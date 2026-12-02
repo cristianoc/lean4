@@ -217,7 +217,7 @@ mutual
     else
       let { kind := .thm, constInfo, .. } ← getAsyncConstInfo declName | return false
       let .thmInfo info ← traceBlock "isRflTheorem theorem body" constInfo | return false
-      isRflProofCore includeBackward info.type info.value
+      isRflProofCore includeBackward info.type (observedRead .value info.name info.value)
 end
 
 def isRflTheorem (declName : Name) : CoreM Bool :=
@@ -683,16 +683,18 @@ end SimpLemmaNames
 The theorems in a simp set.
 -/
 structure SimpTheorems where
-  pre          : SimpTheoremTree := DiscrTree.empty
-  post         : SimpTheoremTree := DiscrTree.empty
-  lemmaNames   : SimpLemmaNames := {}
+  pre           : SimpTheoremTree := DiscrTree.empty
+  post          : SimpTheoremTree := DiscrTree.empty
+  lemmaNames    : SimpLemmaNames := {}
   /--
   Constants (and let-declaration `FVarId`) to unfold.
   When `zetaDelta := false`, the simplifier will expand a let-declaration if it is in this set.
   -/
-  toUnfold     : PHashSet Name := {}
-  erased       : PHashSet Origin := {}
-  toUnfoldThms : PHashMap Name (Array Name) := {}
+  toUnfold      : PHashSet Name := {}
+  erased        : PHashSet Origin := {}
+  toUnfoldThms  : PHashMap Name (Array Name) := {}
+  /-- True iff this `SimpTheorems` originated from the global default `simpExtension`. -/
+  isDefaultSimp : Bool := false
   deriving Inhabited
 
 partial def SimpTheorems.eraseCore (d : SimpTheorems) (thmId : Origin) : SimpTheorems :=
@@ -746,12 +748,15 @@ def SimpTheorems.addLetDeclToUnfold (d : SimpTheorems) (fvarId : FVarId) : SimpT
 
 /-- Return `true` if `declName` is tagged to be unfolded using `unfoldDefinition?` (i.e., without using equational theorems). -/
 def SimpTheorems.isDeclToUnfold (d : SimpTheorems) (declName : Name) : Bool :=
-  d.toUnfold.contains declName
+  d.toUnfold.contains (observedMapEntry `Lean.Meta.simpExtension declName declName)
 
 def SimpTheorems.isLetDeclToUnfold (d : SimpTheorems) (fvarId : FVarId) : Bool :=
   d.toUnfold.contains fvarId.name -- See comment at `addLetDeclToUnfold`
 
 def SimpTheorems.isLemma (d : SimpTheorems) (thmId : Origin) : Bool :=
+  let thmId := match thmId with
+    | .decl n _ _ => observedMapEntry `Lean.Meta.simpExtension n thmId
+    | _ => thmId
   d.lemmaNames.contains thmId
 
 /-- Register the equational theorems for the given definition. -/
@@ -865,7 +870,7 @@ Use the simp set's attribute or `Lean.Meta.addSimpTheorem` to add theorems to th
 abbrev SimpExtension := SimpleScopedEnvExtension SimpEntry SimpTheorems
 
 def SimpExtension.getTheorems (ext : SimpExtension) : CoreM SimpTheorems :=
-  return ext.getState (← getEnv)
+  return observedRead .simpSet ext.ext.name (ext.getState (← getEnv))
 
 /--
 Adds a simp theorem to a simp extension
@@ -880,7 +885,7 @@ def mkSimpExt (name : Name := by exact decl_name%) : IO SimpExtension :=
   registerSimpleScopedEnvExtensionWithSummaries (build := SimpModuleSummary.ofEntries)
     (addImported := SimpModuleSummary.addImported) {
     name     := name
-    initial  := {}
+    initial  := { isDefaultSimp := name == `Lean.Meta.simpExtension }
     addEntry := fun d e => d.addSimpEntry e
     exportEntry? := fun _ e =>
       -- export only annotations on public decls
@@ -934,6 +939,9 @@ def SimpTheoremsArray.eraseTheorem (thmsArray : SimpTheoremsArray) (thmId : Orig
   thmsArray.map fun thms => thms.eraseCore thmId
 
 def SimpTheoremsArray.isErased (thmsArray : SimpTheoremsArray) (thmId : Origin) : Bool :=
+  let thmId := match thmId with
+    | .decl n _ _ => observedMapEntry `Lean.Meta.simpExtension n thmId
+    | _ => thmId
   thmsArray.any fun thms => thms.erased.contains thmId
 
 def SimpTheoremsArray.isDeclToUnfold (thmsArray : SimpTheoremsArray) (declName : Name) : Bool :=

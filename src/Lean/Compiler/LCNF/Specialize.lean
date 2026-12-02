@@ -35,14 +35,21 @@ builtin_initialize specCacheExt : SimplePersistentEnvExtension CacheEntry Cache 
       { exported := #[], server := #[], «private» := entries.toArray }
     asyncMode     := .sync
     replay?       := some <| SimplePersistentEnvExtension.replayOfFilter
-      (!·.contains ·.key) addEntry
+      (fun cache e =>
+        let absent := !cache.contains e.key
+        if recordReadsEnabled then
+          observedRead .specializationReplayKey (.num .anonymous e.key.hash.toNat) absent
+        else absent) addEntry
   }
 
+def cacheForKey (key : Expr) : SimplePersistentEnvExtension CacheEntry Cache :=
+  if recordReadsEnabled then specCacheExt.forEntryKey (.num .anonymous key.hash.toNat) else specCacheExt
+
 public def cacheSpec (key : Expr) (declName : Name) : CoreM Unit :=
-  modifyEnv fun env => specCacheExt.addEntry env { key, declName }
+  modifyEnv fun env => (cacheForKey key).addEntry env { key, declName }
 
 public def findSpecCache? (key : Expr) : CoreM (Option Name) :=
-  return specCacheExt.getState (← getEnv) |>.find? key
+  return (cacheForKey key).getState (← getEnv) |>.find? key
 
 structure Context where
   /--

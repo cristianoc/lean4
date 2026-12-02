@@ -112,10 +112,10 @@ def registerStructure (env : Environment) (e : StructureDescr) : Environment :=
   have : Inhabited Environment := ⟨env⟩
   -- Write-once, as for `MapDeclarationExtension.insert`, except for `setStructureParents` below
   -- adding the parent info once the parent projections exist.
-  if structureExt.getState env |>.snd.map.contains e.structName then
+  if structureExt.getStateForKey e.structName env |>.snd.map.contains e.structName then
     panic! s!"structure `{e.structName}` is already registered"
   else
-    structureExt.addEntry (log := .decl e.structName) env {
+    structureExt.addEntryForKey e.structName (log := .decl e.structName) env {
       structName := e.structName
       fieldNames := e.fields.map fun e => e.fieldName
       fieldInfo  := e.fields.qsort StructureFieldInfo.lt
@@ -126,15 +126,15 @@ Sets parent projection info for a structure defined in the current module.
 Throws an error if the structure has not already been registered with `Lean.registerStructure`.
 -/
 def setStructureParents [Monad m] [MonadEnv m] [MonadError m] (structName : Name) (parentInfo : Array StructureParentInfo) : m Unit := do
-  let some info := structureExt.getState (← getEnv) |>.snd.map.find? structName
+  let some info := structureExt.getStateForKey structName (← getEnv) |>.snd.map.find? structName
     | throwError "cannot set structure parents for `{structName}`, structure not defined in current module"
-  modifyEnv (structureExt.addEntry (log := .decl structName) · { info with parentInfo })
+  modifyEnv (structureExt.addEntryForKey structName (log := .decl structName) · { info with parentInfo })
 
 /-- Gets the `StructureInfo` if `structName` has been declared as a structure to the elaborator. -/
 def getStructureInfo? (env : Environment) (structName : Name) : Option StructureInfo :=
   match env.getModuleIdxFor? structName with
-  | some modIdx => structureExt.getModuleEntries env modIdx |>.binSearch { structName } StructureInfo.lt
-  | none        => structureExt.getState env |>.snd.map.find? structName
+  | some modIdx => structureExt.getModuleEntriesForKey structName env modIdx |>.binSearch { structName } StructureInfo.lt
+  | none        => structureExt.getStateForKey structName env |>.snd.map.find? structName
 
 /--
 Gets the `StructureInfo` for `structName`, which is assumed to have been declared as a structure to the elaborator.

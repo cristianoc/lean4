@@ -14,6 +14,7 @@ import Lean.Compiler.Options
 import Lean.Compiler.InitAttr  -- for `runInitAttrsForModules` on snapshot load
 import Lean.Linter.PersistentLintLog
 import Lean.Util.ProfilerServer
+import Lean.Elab.MutualDef
 
 public section
 
@@ -266,6 +267,73 @@ private def setMainModule (snap : Language.Lean.InitialSnapshot) (m : Name) :
     result? := some { parsed with
       processedSnap := .finished none newProcessed } }
 
+@[extern "lean_enable_read_recording"]
+private opaque enableReadRecording : BaseIO Unit
+
+@[extern "lean_disable_read_recording"]
+private opaque disableReadRecording : BaseIO Unit
+
+@[extern "lean_collect_reads"]
+private opaque collectReads : BaseIO (Array (Nat × UInt8 × Name))
+
+@[extern "lean_collect_reads_cutoff"]
+private opaque collectReadsCutoff : BaseIO (Array String × Array (UInt8 × UInt8 × Name))
+
+private def pushReadsU32 (b : ByteArray) (v : UInt32) : ByteArray :=
+  let b := b.push (v &&& 0xff).toUInt8
+  let b := b.push ((v >>> 8) &&& 0xff).toUInt8
+  let b := b.push ((v >>> 16) &&& 0xff).toUInt8
+  b.push ((v >>> 24) &&& 0xff).toUInt8
+
+private def pushReadsStr (b : ByteArray) (s : String) : ByteArray :=
+  let bytes := s.toUTF8
+  (pushReadsU32 b bytes.size.toUInt32).append bytes
+
+def writeReads (path : System.FilePath) (env : Environment) : IO Unit := do
+  disableReadRecording
+  let cutoff := (← IO.getEnv "LAKE_READ_CUTOFF") == some "1"
+  if cutoff then
+    let (exts, rows) ← collectReadsCutoff
+    let mut buf := ByteArray.emptyWithCapacity (64 + rows.size * 32)
+    -- Magic "LMR1"
+    buf := buf.push 0x4c |>.push 0x4d |>.push 0x52 |>.push 0x31
+    buf := pushReadsU32 buf exts.size.toUInt32
+    for ext in exts do
+      buf := pushReadsStr buf ext
+    buf := pushReadsU32 buf rows.size.toUInt32
+    for (kind, extId, n) in rows do
+      buf := buf.push kind |>.push extId
+      if kind == 15 || kind == 17 then
+        buf := buf.push 1
+        buf := pushReadsStr buf n.getPrefix.toString
+        buf := pushReadsStr buf n.getString!
+      else if kind == 9 then
+        match env.getModuleIdxFor? n >>= (env.header.moduleNames[·]?) with
+        | some owner =>
+          buf := buf.push 1
+          buf := pushReadsStr buf n.toString
+          buf := pushReadsStr buf owner.toString
+        | none =>
+          buf := buf.push 0
+          buf := pushReadsStr buf n.toString
+      else
+        buf := buf.push 0
+        buf := pushReadsStr buf n.toString
+    IO.FS.writeBinFile (path.addExtension "reads.tmp") buf
+  else
+    let rows ← collectReads
+    IO.FS.withFile (path.addExtension "reads.tmp") .write fun out => do
+      for (pos, kind, n) in rows do
+        let row := if kind == 13 || kind == 15 || kind == 17 then
+          #[toJson pos, toJson kind.toNat, toJson n.getPrefix.toString, toJson n.getString!]
+        else
+          #[toJson pos, toJson kind.toNat, toJson n.toString]
+        out.putStrLn (Json.arr row).compress
+  IO.FS.rename (path.addExtension "reads.tmp") (path.addExtension "reads")
+
+@[extern "lean_record_command_pos"]
+private opaque setReadCommand (pos : USize) : BaseIO Unit
+
 def runFrontend
     (input : String)
     (opts : Options)
@@ -283,6 +351,7 @@ def runFrontend
     (incrLoadFileName? : Option System.FilePath := none)
     (incrHeaderSaveFileName? : Option System.FilePath := none)
     : IO (Option Environment) := do
+  if recordReadsEnabled then enableReadRecording
   let startTime := (← IO.monoNanosNow).toFloat / 1000000000
   let inputCtx := Parser.mkInputContext input fileName
   -- default `cmdlineSnapshots` to true (not done as default value for API back-compat reasons)
@@ -338,6 +407,8 @@ def runFrontend
   let severityOverrides := errorOnKinds.foldl (·.insert · .error) {}
 
   -- reporting should be done before any early exit from the function
+  -- Output generation and diagnostic rendering belong to the module as a whole.
+  if recordReadsEnabled then setReadCommand (input.utf8ByteSize + 1).toUSize
   let hasErrors ← snaps.runAndReport opts jsonOutput severityOverrides
 
   let some cmdState := Language.Lean.waitForFinalCmdState? snap
@@ -390,6 +461,8 @@ def runFrontend
       let commandLints := collectCommandLints snaps none #[]
       let env ← Linter.recordLints inputCtx.fileMap env commandLints
       writeModule (writeIR := !Compiler.compiler.postponeCompile.get finalOpts) env oleanFileName
+      if recordReadsEnabled then
+        Term.ProofCache.saveProofCache (oleanFileName.addExtension "preads")
 
   if let some ileanFileName := ileanFileName? then
     let trees := snaps.getAll.flatMap (match ·.infoTree? with | some t => #[t] | _ => #[])

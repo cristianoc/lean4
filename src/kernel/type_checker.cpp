@@ -24,6 +24,7 @@ Author: Leonardo de Moura
 #include "kernel/inductive.h"
 
 namespace lean {
+void record_command_read(uint8_t kind, name const & n);
 static name * g_kernel_fresh = nullptr;
 static expr * g_dont_care    = nullptr;
 static name * g_bool_true    = nullptr;
@@ -553,6 +554,7 @@ optional<constant_info> type_checker::is_delta(expr const & e) const {
 optional<expr> type_checker::unfold_definition_core(expr const & e) {
     if (is_constant(e)) {
         if (auto d = is_delta(e)) {
+            record_command_read(6, d->get_name());
             levels const & us = const_levels(e);
             size_t len = length(us);
             if (m_diag) {

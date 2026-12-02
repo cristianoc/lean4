@@ -257,8 +257,8 @@ private def printIdCore (sigOnly : Bool) (id : Name) : CommandElabM Unit := do
     | some .defn => printDefLike sigOnly "def" id us t none (if u then .unsafe else .safe)
     | some .thm => printDefLike sigOnly "theorem" id us t none (if u then .unsafe else .safe)
     | _  => printAxiomLike "axiom" id us t (if u then .unsafe else .safe)
-  | ConstantInfo.defnInfo  { levelParams := us, type := t, value := v, safety := s, .. } => printDefLike sigOnly "def" id us t v s
-  | ConstantInfo.thmInfo  { levelParams := us, type := t, value := v, .. } => printDefLike sigOnly "theorem" id us t v
+  | ConstantInfo.defnInfo  { levelParams := us, type := t, value := v, safety := s, .. } => printDefLike sigOnly "def" id us t (if sigOnly then v else observedRead .value id v) s
+  | ConstantInfo.thmInfo  { levelParams := us, type := t, value := v, .. } => printDefLike sigOnly "theorem" id us t (if sigOnly then v else observedRead .value id v)
   | ConstantInfo.opaqueInfo  { levelParams := us, type := t, isUnsafe := u, .. } => printAxiomLike "opaque" id us t (if u then .unsafe else .safe)
   | ConstantInfo.quotInfo  { levelParams := us, type := t, .. } => printQuot id us t
   | ConstantInfo.ctorInfo { levelParams := us, type := t, isUnsafe := u, .. } => printAxiomLike "constructor" id us t (if u then .unsafe else .safe)

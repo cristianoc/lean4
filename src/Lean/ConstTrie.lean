@@ -9,6 +9,7 @@ prelude
 public import Init.System.IO
 public import Init.Data.Option.BasicAux
 import Lean.Data.Name
+public import Lean.Declaration
 import Std.Data.HashMap.Basic
 import Std.Data.HashSet.Basic
 import Init.Data.Array.QSort
@@ -302,14 +303,22 @@ the result cannot be compacted, e.g. into an incremental snapshot.
 public def withCache (t : ImportedConsts α) : BaseIO (ImportedConsts α) := do
   return { t with cache? := some (← LookupCache.new) }
 
-/-- Finds the value for `n` together with the index of the first module declaring it. -/
-public def findEntry? (t : ImportedConsts α) (n : Name) : Option (α × Nat) :=
+/-- Cache-miss traversal shared by full-entry and origin queries. -/
+@[inline] public def findEntryForCache (t : ImportedConsts α) (n : Name) : Option (α × Nat) :=
   let path := prefixesOf n
   t.tree.findEntryAux path path.size
 
+/-- Finds the value for `n` together with the index of the first module declaring it. -/
+public def findEntry? (t : ImportedConsts α) (n : Name) : Option (α × Nat) :=
+  t.findEntryForCache (observedRead .info n n)
+
+@[export lean_imported_consts_find_origin_core]
+def findOriginCore (t : ImportedConsts ConstantInfo) (n : Name) : Option (ConstantInfo × Nat) :=
+  t.findEntryForCache n
+
 @[export lean_imported_extra_consts_find_entry_core]
 def findExtraEntryCore (t : ImportedConsts Unit) (n : Name) : Option (Unit × Nat) :=
-  t.findEntry? n
+  t.findEntryForCache n
 
 /--
 Implementation of `findExtraEntryCached?` in C++ (`src/library/const_cache.cpp`), where cache hits
@@ -325,7 +334,7 @@ else a process-global one; sound because `t` is immutable per import set.
 -/
 @[inline] public def findExtraEntryCached? (t : ImportedConsts Unit) (n : Name) :
     Option (Unit × Nat) :=
-  findExtraEntryCachedImpl t.cache? t n
+  findExtraEntryCachedImpl t.cache? t (observedRead .presence n n)
 
 /--
 The module index of `findExtraEntryCached?` plus one, or zero if not found; returning a scalar avoids
@@ -337,11 +346,12 @@ opaque findExtraModIdxCachedImpl (cache? : @& Option LookupCache) (t : @& Import
 
 @[inherit_doc findExtraEntryCached?, inline]
 public def findExtraModIdxCached? (t : ImportedConsts Unit) (n : Name) : Option Nat :=
-  match findExtraModIdxCachedImpl t.cache? t n with
+  match findExtraModIdxCachedImpl t.cache? t (observedRead .presence n n) with
   | 0 => none
   | i + 1 => some i
 
 public def find? (t : ImportedConsts α) (n : Name) : Option α :=
+  let n := observedRead .info n n
   let path := prefixesOf n
   t.tree.findValAux path path.size
 

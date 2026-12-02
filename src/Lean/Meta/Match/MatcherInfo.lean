@@ -143,7 +143,7 @@ def getMatcherInfo? (env : Environment) (declName : Name) : Option MatcherInfo :
   -- avoid blocking on async decls whose names look nothing like matchers
   let .str _ s := declName.eraseMacroScopes | none
   guard <| s.startsWith "match_"
-  (extension.getState (asyncDecl := declName) env).map.find? declName
+  (extension.getStateForKey declName (asyncDecl := declName) env).2.map.find? declName
 
 end Extension
 

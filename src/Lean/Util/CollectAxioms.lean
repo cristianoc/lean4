@@ -53,7 +53,7 @@ partial def collect
   modify fun s => { s with axioms := {}, seen := s.seen.insert c #[] }
   let collectExpr (e : Expr) : M Unit := e.getUsedConstants.forM (collect extFind?)
   -- Take constants from the kernel env, which may differ from the elab env for (async) errors.
-  match env.checked.get.find? c with
+  match env.checked.get.find? (observedRead .axiomWalk c c) with
   | some (.axiomInfo v)  =>
       modify fun s => { s with axioms := s.axioms.insert c }
       collectExpr v.type
@@ -101,7 +101,7 @@ instance : Inhabited ExportedAxiomsState := ⟨{}⟩
 /-- Look up pre-computed axioms for an imported declaration. -/
 def ExportedAxiomsState.find? (s : ExportedAxiomsState) (env : Environment)
     (c : Name) : Option (Array Name) :=
-  match env.getModuleIdxFor? c with
+  match env.getModuleIdxFor? (observedRead .axiomEntry c c) with
   | some modIdx =>
     if h : modIdx.toNat < s.importedModuleEntries.size then
       match s.importedModuleEntries[modIdx].binSearch (c, #[]) (fun a b => Name.quickLt a.1 b.1) with
@@ -149,7 +149,7 @@ builtin_initialize exportedAxiomsExt :
 public def collectAxioms [Monad m] [MonadEnv m] (constName : Name) : m (Array Name) := do
   let env ← getEnv
   let privateEnv := env.setExporting false
-  let s := exportedAxiomsExt.getState (asyncMode := .mainOnly) env
+  let s := exportedAxiomsExt.getStateForKey constName (asyncMode := .mainOnly) env
   return CollectAxioms.runM privateEnv do
     CollectAxioms.collectAndGet s.find? constName
 

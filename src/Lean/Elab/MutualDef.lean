@@ -8,6 +8,7 @@ prelude
 public import Lean.Elab.Deriving.Basic
 public import Lean.Elab.PreDefinition.Main
 import Lean.Elab.ErrorUtils
+import Std.Sync.Mutex
 public section
 namespace Lean.Elab
 open Lean.Parser.Term
@@ -1192,6 +1193,653 @@ register_builtin_option warn.redundantExpose : Bool := {
   descr    := "warn about redundant `@[expose]`/`@[no_expose]` attributes"
 }
 
+namespace ProofCache
+
+@[extern "lean_proof_reads_begin"]
+private opaque proofReadsBegin : BaseIO Unit
+
+@[extern "lean_proof_reads_end"]
+private opaque proofReadsEnd : BaseIO (Array (UInt8 × UInt8 × Name))
+
+@[extern "lean_replay_proof_reads"]
+private opaque replayProofReads (rows : @& Array (UInt8 × UInt8 × Name)) : BaseIO Unit
+
+@[extern "lean_keyed_cutoff_ext_names"]
+private opaque keyedCutoffExtNames (u : Unit) : Array String
+
+@[extern "lean_hash_compacted_value"]
+private unsafe opaque compactHash {α : Type} (v : @& α) : IO UInt64
+
+private structure ProofImportDiff where
+  anyNameChanged : Bool := false
+  sigChanged : Std.HashSet String := {}
+  infoChanged : Std.HashSet String := {}
+  bodyChanged : Std.HashSet String := {}
+  changedSuffixes : Std.HashSet String := {}
+  extWholeChanged : Std.HashSet String := {}
+  extKeysChanged : Std.HashSet (String × String) := {}
+  localModules : Std.HashSet String := {}
+  changedMods : Std.HashSet String := {}
+  changedOwnerExts : Std.HashSet (String × String) := {}
+  syntaxOnly : Std.HashMap String String := {}
+  isolatedInitializers : Std.HashSet String := {}
+  deriving Inhabited
+
+private structure SavedProofEntry where
+  declName : Name
+  isRec : Bool := false
+  stxHash : UInt64
+  localConstNamesHash : UInt64
+  localExtHashes : Array (String × UInt64)
+  auxNames : Array Name
+  realizedNames : Array Name := #[]
+  extraModUses : Array ExtraModUse
+  reads : Array (UInt8 × UInt8 × Name)
+  deriving Inhabited
+
+private structure LoadedProofCache where
+  importDiff : ProofImportDiff
+  prevConsts : Std.HashMap Name ConstantInfo
+  entries : Std.HashMap Name SavedProofEntry
+  keyedExts : Array String
+  deriving Inhabited
+
+private initialize loadedCacheRef : IO.Ref (Option (Option LoadedProofCache)) ← IO.mkRef none
+private initialize newEntriesMutex : Std.Mutex (Array SavedProofEntry) ← Std.Mutex.new #[]
+private initialize reusedCountRef : IO.Ref Nat ← IO.mkRef 0
+private initialize extHashMemoRef : IO.Ref (Std.HashMap String (USize × UInt64 × Bool)) ← IO.mkRef {}
+
+/-! Compact binary codec for `LPR1` (saved proofs) and `LPD1` (import diff). -/
+private def pushU32 (b : ByteArray) (v : UInt32) : ByteArray :=
+  b.push (v &&& 0xff).toUInt8
+   |>.push ((v >>> 8) &&& 0xff).toUInt8
+   |>.push ((v >>> 16) &&& 0xff).toUInt8
+   |>.push ((v >>> 24) &&& 0xff).toUInt8
+
+private def pushU64 (b : ByteArray) (v : UInt64) : ByteArray :=
+  pushU32 (pushU32 b (v &&& 0xffffffff).toUInt32) (v >>> 32).toUInt32
+
+private def pushStr (b : ByteArray) (s : String) : ByteArray :=
+  let bytes := s.toUTF8
+  (pushU32 b bytes.size.toUInt32).append bytes
+
+private def pushName (b : ByteArray) : Name → ByteArray
+  | .anonymous => b.push 0
+  | .str p s => pushStr ((pushName b p).push 1) s
+  | .num p n => pushU64 ((pushName b p).push 2) n.toUInt64
+
+private structure Reader where
+  data : ByteArray
+  pos : Nat
+
+private def readU8 (r : Reader) : Option (UInt8 × Reader) :=
+  if h : r.pos < r.data.size then some (r.data[r.pos], { r with pos := r.pos + 1 }) else none
+
+private def readU32 (r : Reader) : Option (UInt32 × Reader) :=
+  if r.pos + 4 ≤ r.data.size then
+    let b0 := r.data[r.pos]!.toUInt32
+    let b1 := r.data[r.pos + 1]!.toUInt32
+    let b2 := r.data[r.pos + 2]!.toUInt32
+    let b3 := r.data[r.pos + 3]!.toUInt32
+    some (b0 ||| (b1 <<< 8) ||| (b2 <<< 16) ||| (b3 <<< 24), { r with pos := r.pos + 4 })
+  else none
+
+private def readU64 (r : Reader) : Option (UInt64 × Reader) := do
+  let (lo, r) ← readU32 r
+  let (hi, r) ← readU32 r
+  return (lo.toUInt64 ||| (hi.toUInt64 <<< 32), r)
+
+private def readStr (r : Reader) : Option (String × Reader) := do
+  let (len, r) ← readU32 r
+  let n := len.toNat
+  if r.pos + n ≤ r.data.size then
+    let s ← String.fromUTF8? (r.data.extract r.pos (r.pos + n))
+    return (s, { r with pos := r.pos + n })
+  else none
+
+private partial def readNameAux (r : Reader) (acc : Name) : Option (Name × Reader) := do
+  let (tag, r) ← readU8 r
+  match tag with
+  | 0 => return (acc, r)
+  | 1 =>
+    let (s, r) ← readStr r
+    readNameAux r (.str acc s)
+  | 2 =>
+    let (v, r) ← readU64 r
+    readNameAux r (.num acc v.toNat)
+  | _ => none
+
+private def pushNameFlat (b : ByteArray) (n : Name) : ByteArray := Id.run do
+  let mut parts : Array (Sum String Nat) := #[]
+  let mut cur := n
+  while !cur.isAnonymous do
+    match cur with
+    | .str p s => parts := parts.push (.inl s); cur := p
+    | .num p k => parts := parts.push (.inr k); cur := p
+    | .anonymous => break
+  let mut out := b
+  for rev in [:parts.size] do
+    if let some p := parts[parts.size - 1 - rev]? then
+      match p with
+      | .inl s => out := pushStr (out.push 1) s
+      | .inr k => out := pushU64 (out.push 2) k.toUInt64
+  return out.push 0
+
+private def readName (r : Reader) : Option (Name × Reader) :=
+  readNameAux r .anonymous
+
+private def readStrSet (r : Reader) : Option (Std.HashSet String × Reader) := do
+  let (len, r) ← readU32 r
+  let mut r := r
+  let mut s := Std.HashSet.emptyWithCapacity len.toNat
+  for _ in [:len.toNat] do
+    let (v, r') ← readStr r
+    r := r'
+    s := s.insert v
+  return (s, r)
+
+private def readStrPairSet (r : Reader) : Option (Std.HashSet (String × String) × Reader) := do
+  let (len, r) ← readU32 r
+  let mut r := r
+  let mut s := Std.HashSet.emptyWithCapacity len.toNat
+  for _ in [:len.toNat] do
+    let (a, r1) ← readStr r
+    let (b, r2) ← readStr r1
+    r := r2
+    s := s.insert (a, b)
+  return (s, r)
+
+private def readStrMap (r : Reader) : Option (Std.HashMap String String × Reader) := do
+  let (len, r) ← readU32 r
+  let mut r := r
+  let mut m := Std.HashMap.emptyWithCapacity len.toNat
+  for _ in [:len.toNat] do
+    let (k, r1) ← readStr r
+    let (v, r2) ← readStr r1
+    r := r2
+    m := m.insert k v
+  return (m, r)
+
+private def decodeImportDiff (data : ByteArray) : Option ProofImportDiff := do
+  let r : Reader := { data, pos := 0 }
+  let (mg, r) ← readU32 r
+  if mg != 0x3144504C then none -- "LPD1"
+  let (anyB, r) ← readU8 r
+  let (sigChanged, r) ← readStrSet r
+  let (infoChanged, r) ← readStrSet r
+  let (bodyChanged, r) ← readStrSet r
+  let (changedSuffixes, r) ← readStrSet r
+  let (extWholeChanged, r) ← readStrSet r
+  let (extKeysChanged, r) ← readStrPairSet r
+  let (localModules, r) ← readStrSet r
+  let (changedMods, r) ← readStrSet r
+  let (changedOwnerExts, r) ← readStrPairSet r
+  let (syntaxOnly, r) ← readStrMap r
+  let (isolatedInitializers, _) ← readStrSet r
+  return {
+    anyNameChanged := anyB != 0, sigChanged, infoChanged, bodyChanged, changedSuffixes
+    extWholeChanged, extKeysChanged, localModules, changedMods, changedOwnerExts
+    syntaxOnly, isolatedInitializers
+  }
+
+private def encodeSavedEntries (entries : Array SavedProofEntry) : ByteArray := Id.run do
+  let mut b := ByteArray.emptyWithCapacity 4096
+  b := pushU32 b 0x3352504C -- "LPR3"
+  b := pushU32 b entries.size.toUInt32
+  for e in entries do
+    b := pushNameFlat b e.declName
+    b := b.push (if e.isRec then 1 else 0)
+    b := pushU64 b e.stxHash
+    b := pushU64 b e.localConstNamesHash
+    b := pushU32 b e.localExtHashes.size.toUInt32
+    for (ext, h) in e.localExtHashes do
+      b := pushStr b ext
+      b := pushU64 b h
+    b := pushU32 b e.auxNames.size.toUInt32
+    for a in e.auxNames do
+      b := pushNameFlat b a
+    b := pushU32 b e.realizedNames.size.toUInt32
+    for rn in e.realizedNames do
+      b := pushNameFlat b rn
+    b := pushU32 b e.extraModUses.size.toUInt32
+    for u in e.extraModUses do
+      b := pushNameFlat b u.module
+      b := b.push (if u.isExported then 1 else 0)
+      b := b.push (if u.isMeta then 1 else 0)
+    b := pushU32 b e.reads.size.toUInt32
+    for (k, eid, n) in e.reads do
+      b := b.push k |>.push eid
+      b := pushNameFlat b n
+  return b
+
+private def decodeSavedEntries (data : ByteArray) : Option (Std.HashMap Name SavedProofEntry) := do
+  let r : Reader := { data, pos := 0 }
+  let (mg, r) ← readU32 r
+  if mg != 0x3352504C then none -- "LPR3"
+  let (nEnt, r) ← readU32 r
+  let mut r := r
+  let mut out := Std.HashMap.emptyWithCapacity nEnt.toNat
+  for _ in [:nEnt.toNat] do
+    let (declName, r0) ← readName r
+    let (isRecB, r1) ← readU8 r0
+    let (stxHash, r2) ← readU64 r1
+    let (localConstNamesHash, r3) ← readU64 r2
+    let (nExts, r4) ← readU32 r3
+    r := r4
+    let mut localExtHashes := Array.emptyWithCapacity nExts.toNat
+    for _ in [:nExts.toNat] do
+      let (ext, ra) ← readStr r
+      let (h, rb) ← readU64 ra
+      r := rb
+      localExtHashes := localExtHashes.push (ext, h)
+    let (nAux, r5) ← readU32 r
+    r := r5
+    let mut auxNames := Array.emptyWithCapacity nAux.toNat
+    for _ in [:nAux.toNat] do
+      let (a, ra) ← readName r
+      r := ra
+      auxNames := auxNames.push a
+    let (nReal, r5b) ← readU32 r
+    r := r5b
+    let mut realizedNames := Array.emptyWithCapacity nReal.toNat
+    for _ in [:nReal.toNat] do
+      let (rn, ra) ← readName r
+      r := ra
+      realizedNames := realizedNames.push rn
+    let (nUses, r6) ← readU32 r
+    r := r6
+    let mut extraModUses := Array.emptyWithCapacity nUses.toNat
+    for _ in [:nUses.toNat] do
+      let (m, ra) ← readName r
+      let (expB, rb) ← readU8 ra
+      let (metaB, rc) ← readU8 rb
+      r := rc
+      extraModUses := extraModUses.push { module := m, isExported := expB != 0, isMeta := metaB != 0 }
+    let (nReads, r7) ← readU32 r
+    r := r7
+    let mut reads := Array.emptyWithCapacity nReads.toNat
+    for _ in [:nReads.toNat] do
+      let (k, ra) ← readU8 r
+      let (eid, rb) ← readU8 ra
+      let (nm, rc) ← readName rb
+      r := rc
+      reads := reads.push (k, eid, nm)
+    out := out.insert declName {
+      declName, isRec := isRecB != 0, stxHash, localConstNamesHash, localExtHashes, auxNames, realizedNames, extraModUses, reads
+    }
+  return out
+
+private unsafe def loadProofCacheOnceUnsafe : IO (Option LoadedProofCache) := do
+  if let some cached ← loadedCacheRef.get then
+    return cached
+  let load : IO (Option LoadedProofCache) := do
+    let some prevBase ← IO.getEnv "LEAN_PROOF_CACHE" | return none
+    let some diffPath ← IO.getEnv "LEAN_PROOF_DIFF" | return none
+    let oleanPath := System.FilePath.mk prevBase
+    let serverPath := System.FilePath.mk (prevBase ++ ".server")
+    let privPath := System.FilePath.mk (prevBase ++ ".private")
+    let preadsPath := System.FilePath.mk (prevBase ++ ".preads")
+    unless (← oleanPath.pathExists) && (← preadsPath.pathExists) &&
+        (← (System.FilePath.mk diffPath).pathExists) do
+      return none
+    let diffBytes ← IO.FS.readBinFile diffPath
+    let some importDiff := decodeImportDiff diffBytes | return none
+    let preadsBytes ← IO.FS.readBinFile preadsPath
+    let some entries := decodeSavedEntries preadsBytes | return none
+    let mut parts : Array System.FilePath := #[oleanPath]
+    if ← serverPath.pathExists then parts := parts.push serverPath
+    if ← privPath.pathExists then parts := parts.push privPath
+    let loaded ← readModuleDataParts parts
+    if loaded.isEmpty then return none
+    -- Keep compacted regions alive for process lifetime so reused Exprs remain valid until writeModule.
+    let mut totalConsts := 0
+    for (md, region) in loaded do
+      Runtime.forget region
+      totalConsts := totalConsts + md.constants.size
+    let mut prevConsts := Std.HashMap.emptyWithCapacity totalConsts
+    for (md, _) in loaded do
+      for c in md.constants do
+        prevConsts := prevConsts.insert c.name c
+    return some {
+      importDiff, prevConsts, entries
+      keyedExts := keyedCutoffExtNames ()
+    }
+  let result ← load.catchExceptions fun _ => pure none
+  loadedCacheRef.set (some result)
+  return result
+
+private def loadProofCacheOnce : IO (Option LoadedProofCache) :=
+  unsafe loadProofCacheOnceUnsafe
+
+/-- Structural syntax hash ignoring `SourceInfo` spans/positions. -/
+private partial def hashSyntaxNoPos (stx : Syntax) : UInt64 :=
+  match stx with
+  | .missing => 0x1337
+  | .atom _ val => mixHash 1 (hash val)
+  | .ident _ _ val _ => mixHash 2 (hash val)
+  | .node _ kind args =>
+    args.foldl (init := mixHash 3 (hash kind)) fun acc a => mixHash acc (hashSyntaxNoPos a)
+
+private def computeProofStxHash (view : DefView) (sc : Command.Scope) : UInt64 := Id.run do
+  let mut h := hashSyntaxNoPos view.value
+  h := mixHash h (hash sc.currNamespace)
+  h := mixHash h (hash (sc.openDecls.map toString))
+  h := mixHash h (hash (toString sc.opts))
+  if let some doc := view.modifiers.docString? then
+    h := mixHash h (hash doc.getDocString)
+  h := mixHash h (if view.modifiers.isNoncomputable then 11 else 13)
+  h := mixHash h (if view.modifiers.isUnsafe then 17 else 19)
+  h := mixHash h (if view.modifiers.isMeta then 23 else 29)
+  return h
+
+/-- Extensions whose local entries can affect elaboration/tactics inside a proof body. -/
+private def trackedProofLocalExt (ext : String) : Bool :=
+  ["Lean.Meta.simpExtension", "Lean.Meta.instanceExtension", "Lean.Meta.Grind.grindExt",
+   "_private.Lean.Structure.0.Lean.structureExt", "reducibilityCore",
+   "Lean.defeqAttr", "Lean.backwardDefeqAttr", "_private.Lean.Namespace.0.Lean.namespacesExt",
+   "Lean.Meta.Match.Extension.extension", "Lean.Meta.congrKindsExt", "Lean.Meta.congrExtension",
+   "Lean.Elab.Term.elabAsElim", "Lean.Meta.Simp.simprocExtension", "Lean.Meta.Ext.extExtension",
+   "Lean.aliasExtension", "Lean.classExtension", "Lean.Meta.coeDeclAttr",
+   "Lean.Meta.defaultInstanceExtension", "Lean.Meta.unificationHintExtension",
+   "Lean.Meta.eqnOptionsExt", "Lean.Elab.WF.eqnInfoExt", "Lean.Elab.Structural.eqnInfoExt",
+   "Lean.Elab.PartialFixpoint.eqnInfoExt", "Lean.projectionFnInfoExt", "Lean.noConfusionExt",
+   "Lean.auxRecExt", "recExt", "Lean.protectedExt", "Lean.Meta.structuralRecArgPosExt",
+   "_private.Lean.AuxRecursor.0.Lean.sparseCasesOnExt",
+   "_private.Lean.Meta.Constructions.SparseCasesOn.0.Lean.Meta.sparseCasesOnInfoExt",
+   "Lean.Meta.Grind.normExt",
+   "_private.Lean.Meta.Tactic.Grind.EMatchTheorem.0.Lean.Meta.Grind.symbolPrioExt"].contains ext
+
+/-- Declaration-intrinsic extensions whose local entries in `M` only ever attach to decls of `M`. -/
+private def declIntrinsicExt (ext : String) : Bool :=
+  ["_private.Lean.Structure.0.Lean.structureExt", "Lean.Meta.Match.Extension.extension",
+   "Lean.Elab.WF.eqnInfoExt", "Lean.Elab.Structural.eqnInfoExt",
+   "Lean.Elab.PartialFixpoint.eqnInfoExt", "Lean.projectionFnInfoExt", "Lean.noConfusionExt",
+   "Lean.auxRecExt", "recExt", "Lean.protectedExt", "Lean.Meta.structuralRecArgPosExt",
+   "_private.Lean.AuxRecursor.0.Lean.sparseCasesOnExt",
+   "_private.Lean.Meta.Constructions.SparseCasesOn.0.Lean.Meta.sparseCasesOnInfoExt"].contains ext
+
+private def proofLocalStateExt (ext : String) : Bool :=
+  ["Lean.declRangeExt", "Lean.docStringExt", "Lean.versoDocStringExt",
+   "_private.Lean.DocString.Extension.0.Lean.inheritDocStringExt",
+   "_private.Lean.DocString.Extension.0.Lean.moduleDocExt",
+   "Lean.IR.declMapExt", "Lean.Compiler.LCNF.baseExt", "Lean.Compiler.LCNF.monoExt",
+   "Lean.Compiler.LCNF.impureSigExt", "Lean.backwardDefeqAttr", "Lean.defeqAttr",
+   "Lean.Compiler.implementedByAttr", "reducibilityCore",
+   "Lean.Elab.WF.eqnInfoExt", "Lean.Elab.Structural.eqnInfoExt",
+   "Lean.Elab.PartialFixpoint.eqnInfoExt", "Lean.auxRecExt",
+   "_private.Lean.OriginalConstKind.0.Lean.privateConstKindsExt",
+   "Lean.Meta.Match.Extension.extension",
+   "_private.Lean.AuxRecursor.0.Lean.sparseCasesOnExt",
+   "_private.Lean.Meta.Constructions.SparseCasesOn.0.Lean.Meta.sparseCasesOnInfoExt",
+   "Lean.Compiler.inlineAttrs", "Lean.Meta.completionBlackListExt",
+   "Lean.Elab.Term.elabAsElim", "Lean.Meta.simpExtension",
+   "Lean.Meta.simpExtension.moduleSummary", "Lean.Meta.instanceExtension",
+   "Lean.Meta.instanceExtension.moduleSummary", "recExt",
+   "Lean.Meta.structuralRecArgPosExt", "Lean.Compiler.LCNF.specExtension",
+   "Lean.Meta.congrKindsExt", "Lean.protectedExt", "Lean.Compiler.nospecializeAttr",
+   "_private.Lean.Compiler.MetaAttr.0.Lean.metaExt", "Lean.projectionFnInfoExt",
+   "Lean.noConfusionExt", "Lean.Compiler.LCNF.monoTypeExt",
+   "_private.Lean.Compiler.LCNF.MonoTypes.0.Lean.Compiler.LCNF.trivialStructureInfoExt",
+   "_private.Lean.Compiler.LCNF.ToImpureType.0.Lean.Compiler.LCNF.impureTypeExt",
+   "_private.Lean.Compiler.LCNF.ToImpureType.0.Lean.Compiler.LCNF.impureTrivialStructureInfoExt",
+   "_private.Lean.Compiler.LCNF.ToImpureType.0.Lean.Compiler.LCNF.ctorLayoutExt",
+   "_private.Lean.Meta.MethodSpecs.0.Lean.methodSpecsAttr",
+   "_private.Lean.Structure.0.Lean.structureExt",
+   "Lean.Compiler.LCNF.UnreachableBranches.functionSummariesExt",
+   "_private.Lean.Compiler.MetaAttr.0.Lean.declMetaExt"].contains ext
+
+private def proofReviewedExt (ext : String) : Bool :=
+  proofLocalStateExt ext ||
+  ext == "_private.Lean.Compiler.LCNF.Specialize.0.Lean.Compiler.LCNF.Specialize.specCacheExt" ||
+  ext == "_private.Lean.Util.CollectAxioms.0.Lean.exportedAxiomsExt" ||
+  ["_private.Lean.Namespace.0.Lean.namespacesExt", "Lean.Meta.Grind.grindExt",
+   "_private.Lean.ExtraModUses.0.Lean.extraModUses"].contains ext
+
+private unsafe def computeLocalExtHashesUnsafe (env : Environment) : IO (Array (String × UInt64)) := do
+  let exts ← persistentEnvExtensionsRef.get
+  let mut memo ← extHashMemoRef.get
+  let mut out : Array (String × UInt64) := #[]
+  for ext in exts do
+    let nameStr := ext.name.toString
+    if trackedProofLocalExt nameStr then
+      let st := (ext.toEnvExtension.getStateNoRecord (asyncMode := .local) env).state
+      let addr := ptrAddrUnsafe st
+      match memo[nameStr]? with
+      | some (prevAddr, h, nonEmpty) =>
+        if prevAddr == addr then
+          if nonEmpty then out := out.push (nameStr, h)
+        else
+          let ents := (ext.exportEntriesFn env st).private
+          if !ents.isEmpty then
+            let h ← compactHash ents
+            memo := memo.insert nameStr (addr, h, true)
+            out := out.push (nameStr, h)
+          else
+            memo := memo.insert nameStr (addr, 0, false)
+      | none =>
+        let ents := (ext.exportEntriesFn env st).private
+        if !ents.isEmpty then
+          let h ← compactHash ents
+          memo := memo.insert nameStr (addr, h, true)
+          out := out.push (nameStr, h)
+        else
+          memo := memo.insert nameStr (addr, 0, false)
+  extHashMemoRef.set memo
+  return out
+
+private def computeLocalExtHashes (env : Environment) : IO (Array (String × UInt64)) :=
+  unsafe computeLocalExtHashesUnsafe env
+
+private unsafe def getLocalExtraModUsesUnsafe (env : Environment) : IO (List ExtraModUse) := do
+  let exts ← persistentEnvExtensionsRef.get
+  for ext in exts do
+    if ext.name.toString == "_private.Lean.ExtraModUses.0.Lean.extraModUses" then
+      let st := (ext.toEnvExtension.getStateNoRecord (asyncMode := .local) env).state
+      let pair : List ExtraModUse × EnvExtensionState := unsafeCast st
+      return pair.1
+  return []
+
+private def getLocalExtraModUses (env : Environment) : IO (List ExtraModUse) :=
+  unsafe getLocalExtraModUsesUnsafe env
+
+private def computeLocalConstNamesHash (env : Environment) : UInt64 :=
+  env.localConstNamesHashNoRecord
+
+private def sameConstSig (a b : ConstantInfo) : Bool :=
+  a.levelParams == b.levelParams && a.type == b.type &&
+  match a, b with
+  | .thmInfo _, .thmInfo _ | .thmInfo _, .axiomInfo _ | .axiomInfo _, .thmInfo _ => true
+  | .defnInfo x, .defnInfo y => x.hints == y.hints && x.safety == y.safety
+  | .axiomInfo x, .axiomInfo y => x.isUnsafe == y.isUnsafe
+  | .opaqueInfo x, .opaqueInfo y => x.isUnsafe == y.isUnsafe
+  | .quotInfo x, .quotInfo y => x.kind == y.kind
+  | .inductInfo x, .inductInfo y =>
+    x.numParams == y.numParams && x.numIndices == y.numIndices &&
+    x.ctors == y.ctors && x.isRec == y.isRec && x.isUnsafe == y.isUnsafe && x.isReflexive == y.isReflexive
+  | .ctorInfo x, .ctorInfo y =>
+    x.induct == y.induct && x.cidx == y.cidx && x.numParams == y.numParams &&
+    x.numFields == y.numFields && x.isUnsafe == y.isUnsafe
+  | .recInfo x, .recInfo y =>
+    x.numParams == y.numParams && x.numIndices == y.numIndices &&
+    x.numMotives == y.numMotives && x.numMinors == y.numMinors && x.k == y.k &&
+    x.isUnsafe == y.isUnsafe && x.rules.length == y.rules.length &&
+    (x.rules.zip y.rules).all fun (r1, r2) => r1.ctor == r2.ctor && r1.nfields == r2.nfields && r1.rhs == r2.rhs
+  | _, _ => false
+
+private def sameConstFull (a b : ConstantInfo) : Bool :=
+  sameConstSig a b &&
+  match a, b with
+  | .defnInfo x, .defnInfo y => x.value == y.value
+  | .opaqueInfo x, .opaqueInfo y => x.value == y.value
+  | .thmInfo x, .thmInfo y => x.value == y.value
+  | .thmInfo _, .axiomInfo _ | .axiomInfo _, .thmInfo _ => false
+  | _, _ => true
+
+private def lookupExtHash (arr : Array (String × UInt64)) (ext : String) : UInt64 := Id.run do
+  for (k, v) in arr do
+    if k == ext then return v
+  return 0
+
+private def isLazyRealizedName (env : Environment) (n : Name) : Bool :=
+  let envPriv := env.setExporting false
+  if isReservedName envPriv n || isReservedName env n then true
+  else
+    match n with
+    | .str p s =>
+      if (s.startsWith "eq_" || s.startsWith "congr_eq_" || s == "splitter" || s == "eq_def" || s == "eq_unfold") &&
+          (envPriv.findLocalAsyncNoRecord? p).isSome then
+        true
+      else if s.startsWith "_sparseCasesOn" || s.startsWith "_arg_pusher" then
+        isReservedName envPriv p || isReservedName env p ||
+        match p with
+        | .str pp ps =>
+          (ps.startsWith "eq_" || ps.startsWith "congr_eq_" || ps == "splitter") &&
+            (envPriv.findLocalAsyncNoRecord? pp).isSome
+        | _ => false
+      else false
+    | _ => false
+
+private def proofReadsUnaffectedReason (cache : LoadedProofCache) (env : Environment)
+    (curLocalConstNamesHash : UInt64) (curLocalExtHashes : Array (String × UInt64))
+    (saved : SavedProofEntry) : Option String := Id.run do
+  let diff := cache.importDiff
+  for (kindU8, eidU8, name) in saved.reads do
+    let k := kindU8.toNat
+    let keyStr := name.toString
+    -- 1. Check against changed-import diff
+    let impOk := match k with
+      | 0 | 1 | 7 | 26 => !diff.sigChanged.contains keyStr
+      | 2 | 5 => !(diff.sigChanged.contains keyStr || diff.infoChanged.contains keyStr)
+      | 3 | 6 | 20 => !(diff.sigChanged.contains keyStr || diff.infoChanged.contains keyStr || diff.bodyChanged.contains keyStr)
+      | 4 => !diff.extWholeChanged.contains keyStr
+      | 9 => diff.syntaxOnly.contains keyStr ||
+          (diff.changedMods.isEmpty && (env.findLocalAsyncNoRecord? name).isNone && !cache.prevConsts.contains name)
+      | 13 =>
+        match cache.keyedExts[eidU8.toNat]? with
+        | some ext => !diff.extKeysChanged.contains (ext, keyStr)
+        | none => false
+      | 11 =>
+        !(diff.extKeysChanged.contains ("Lean.Meta.instanceExtension", keyStr) ||
+          diff.extKeysChanged.contains ("Lean.Meta.instanceExtension", "_discr_star"))
+      | 15 =>
+        match name with
+        | .str _ owner =>
+          if diff.localModules.contains owner then
+            diff.isolatedInitializers.contains owner && !diff.changedMods.contains owner
+          else true
+        | _ => false
+      | 16 => !diff.localModules.contains keyStr
+      | 17 =>
+        match name with
+        | .str mod extStr => !diff.changedOwnerExts.contains (mod.toString, extStr)
+        | _ => false
+      | 18 | 22 =>
+        if proofLocalStateExt keyStr ||
+            (k == 22 && (keyStr == "_private.Lean.Compiler.LCNF.Specialize.0.Lean.Compiler.LCNF.Specialize.specCacheExt" ||
+              keyStr == "_private.Lean.ExtraModUses.0.Lean.extraModUses")) then true
+        else !diff.extWholeChanged.contains keyStr
+      | 19 => !diff.extKeysChanged.contains ("_private.Lean.Util.CollectAxioms.0.Lean.exportedAxiomsExt", keyStr)
+      | 23 => !diff.extKeysChanged.contains ("_private.Lean.Compiler.LCNF.Specialize.0.Lean.Compiler.LCNF.Specialize.specCacheExt", keyStr)
+      | 24 => !((keyStr == "[anonymous]" && diff.anyNameChanged) || diff.changedSuffixes.contains keyStr)
+      | 25 => if proofReviewedExt keyStr then true else !diff.extWholeChanged.contains keyStr
+      | 12 | 14 => true
+      | _ => false
+    if !impOk then return some s!"imp k={k} eid={eidU8} name={keyStr}"
+
+    -- 2. Check against local declarations/extensions in THIS module before this theorem
+    let isSelfConst := name == saved.declName || saved.auxNames.contains name
+    match k with
+    | 0 | 1 | 7 | 26 =>
+      if !isSelfConst then
+        let curC? := env.findLocalAsyncNoRecord? name
+        let oldC? := cache.prevConsts[name]?
+        match curC?, oldC? with
+        | none, none => pure ()
+        | none, some _ =>
+          -- Lazy on-demand realization (e.g. `foo.eq_1`, `foo.match_1.splitter`, `._sparseCasesOn_N`)
+          -- not yet realized; its base decl is checked separately in `saved.reads`, and `addDecl` re-verifies against it.
+          if !isLazyRealizedName env name then return some s!"loc-sig none/some k={k} name={keyStr}"
+        | some ac, some c2 =>
+          if ac.kind == .thm then
+            match c2 with
+            | .thmInfo _ | .axiomInfo _ =>
+              let sv := ac.toConstantVal
+              if sv.levelParams != c2.levelParams || sv.type != c2.type then return some s!"loc-thm-sig k={k} name={keyStr}"
+            | _ => return some s!"loc-thm-kind k={k} name={keyStr}"
+          else if !sameConstSig ac.toConstantInfo c2 then
+            return some s!"loc-sig-diff k={k} name={keyStr}"
+        | _, _ => return some s!"loc-sig-some/none k={k} name={keyStr}"
+    | 2 | 5 =>
+      if !isSelfConst then
+        let curC? := env.findLocalAsyncNoRecord? name
+        let oldC? := cache.prevConsts[name]?
+        match curC?, oldC? with
+        | none, none => pure ()
+        | none, some _ =>
+          if !isLazyRealizedName env name then return some s!"loc-info none/some k={k} name={keyStr}"
+        | some ac, some c2 =>
+          if ac.kind == .thm then
+            match c2 with
+            | .thmInfo _ | .axiomInfo _ =>
+              let sv := ac.toConstantVal
+              if sv.levelParams != c2.levelParams || sv.type != c2.type then return some s!"loc-info-thm-sig k={k} name={keyStr}"
+            | _ => return some s!"loc-info-thm-kind k={k} name={keyStr}"
+          else if !sameConstFull ac.toConstantInfo c2 then
+            return some s!"loc-info-full-diff k={k} name={keyStr}"
+        | _, _ => return some s!"loc-info-some/none k={k} name={keyStr}"
+    | 3 | 6 | 20 =>
+      if !isSelfConst then
+        let curC? := env.findLocalAsyncNoRecord? name
+        let oldC? := cache.prevConsts[name]?
+        match curC?, oldC? with
+        | none, none => pure ()
+        | none, some _ =>
+          if !isLazyRealizedName env name then return some s!"loc-val none/some k={k} name={keyStr}"
+        | some ac, some c2 =>
+          if ac.kind == .thm then return some s!"loc-val-thm k={k} name={keyStr}"
+          if !sameConstFull ac.toConstantInfo c2 then return some s!"loc-val-diff k={k} name={keyStr}"
+        | _, _ => return some s!"loc-val-some/none k={k} name={keyStr}"
+    | 11 =>
+      if lookupExtHash curLocalExtHashes "Lean.Meta.instanceExtension" !=
+          lookupExtHash saved.localExtHashes "Lean.Meta.instanceExtension" then
+        return some "loc-inst"
+    | 13 =>
+      let some ext := cache.keyedExts[eidU8.toNat]? | return some s!"loc-k13-bad-eid {eidU8}"
+      let baseExt := if ext.startsWith "Lean.Meta.simpExtension." then "Lean.Meta.simpExtension" else ext
+      if trackedProofLocalExt baseExt then
+        let curH := lookupExtHash curLocalExtHashes baseExt
+        let oldH := lookupExtHash saved.localExtHashes baseExt
+        if curH != oldH then
+          -- For declaration-intrinsic extensions, local entries in `M` never affect imported decls.
+          if declIntrinsicExt baseExt &&
+              (env.findLocalAsyncNoRecord? name).isNone && !(cache.prevConsts.contains name) then
+            pure ()
+          else
+            return some s!"loc-k13 ext={baseExt} name={keyStr}"
+    | 18 | 22 =>
+      if trackedProofLocalExt keyStr then
+        if lookupExtHash curLocalExtHashes keyStr != lookupExtHash saved.localExtHashes keyStr then
+          return some s!"loc-k{k} ext={keyStr}"
+    | 24 =>
+      if curLocalConstNamesHash != saved.localConstNamesHash then
+        return some "loc-k24"
+    | _ => pure ()
+  return none
+
+def saveProofCache (path : System.FilePath) : IO Unit := do
+  unless recordReadsEnabled do return
+  let entries ← newEntriesMutex.atomically do
+    let es ← get
+    set (#[] : Array SavedProofEntry)
+    return es
+  if (← IO.getEnv "LEAN_PROOF_CACHE_STATS").isSome then
+    let reused ← reusedCountRef.get
+    IO.eprintln s!"[proof-cache] {path}: reused={reused} total={entries.size}"
+  let bytes := encodeSavedEntries entries
+  IO.FS.writeBinFile path bytes
+
+end ProofCache
+
 def elabMutualDef (vars : Array Expr) (sc : Command.Scope) (views : Array DefView) : TermElabM Unit :=
   if isExample views then
     withoutModifyingEnv do
@@ -1283,7 +1931,7 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
     -- makes `@[simp]` etc harder?
 
     -- commit signature; take level params from type only
-    withHeaderSecVars vars sc #[header] fun vars => do
+    let (sigLevelParams, sigType) ← withHeaderSecVars vars sc #[header] fun vars => do
       let type ← mkForallFVars vars header.type
       let allUserLevelNames := getAllUserLevelNames #[header]
       let type ← withLevelNames allUserLevelNames <| levelMVarToParam type
@@ -1303,6 +1951,7 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
         pure type
 
       async.commitSignature { name := header.declName, levelParams, type }
+      return (levelParams, type)
 
     -- attributes should be applied on the main thread; see below
     -- save before clearing so the deprecation-silencing wrap below can still see `@[deprecated]`
@@ -1317,6 +1966,17 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
       lazyAssignment := s.lazyAssignment.insert infoHole <| infoPromise.resultD default
     }
 
+    let proofReuseMeta? : Option (UInt64 × UInt64 × Array (String × UInt64) × Option ProofCache.LoadedProofCache) ←
+      if recordReadsEnabled && view.deriving?.isNone &&
+          !(← getOptions).getBool `linter.unusedVariables.analyzeTactics false then
+        let stxHash := ProofCache.computeProofStxHash view sc
+        let localNamesHash := ProofCache.computeLocalConstNamesHash async.asyncEnv
+        let localExtHashes ← ProofCache.computeLocalExtHashes async.asyncEnv
+        let cache? ← ProofCache.loadProofCacheOnce
+        pure <| some (stxHash, localNamesHash, localExtHashes, cache?)
+      else
+        pure none
+
     -- now start new thread for body elaboration, then nested thread for kernel checking
     let cancelTk ← IO.CancelToken.new
     let act ←
@@ -1327,8 +1987,205 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
       wrapAsyncAsSnapshot (desc := s!"elaborating proof of {declId.declName}")
         (cancelTk? := cancelTk) fun _ => do profileitM Exception "elaboration" (← getOptions) do
       setEnv async.asyncEnv
+      let mut reused := false
+      if let some (stxHash, localNamesHash, localExtHashes, some cache) := proofReuseMeta? then
+        let dbg := (← IO.getEnv "LEAN_PROOF_CACHE_DEBUG").isSome
+        if let some saved := cache.entries[header.declName]? then
+          if saved.stxHash == stxHash then
+            if let some (.thmInfo oldVal) := cache.prevConsts[header.declName]? then
+              if oldVal.levelParams == sigLevelParams && oldVal.type == sigType then
+                match ProofCache.proofReadsUnaffectedReason cache async.asyncEnv localNamesHash localExtHashes saved with
+                | some reason =>
+                  if dbg then IO.eprintln s!"[proof-miss] {header.declName}: {reason}"
+                | none =>
+                  let auxInfos? : Option (Array ConstantInfo) := Id.run do
+                    let mut acc := Array.emptyWithCapacity saved.auxNames.size
+                    for an in saved.auxNames do
+                      match cache.prevConsts[an]? with
+                      | some (ci@(.thmInfo _)) => acc := acc.push ci
+                      | some (ci@(.defnInfo dv)) =>
+                        if dv.all.length == 1 then acc := acc.push ci else return none
+                      | _ => return none
+                    return some acc
+                  if let some auxInfos := auxInfos? then
+                    try
+                      let docCtx := (← getLCtx, ← getLocalInstances)
+                      -- Realize any reserved names (e.g. `foo.eq_1`, `foo.match_1.splitter`, `._sparseCasesOn_N`)
+                      -- referenced by the cached proof or its aux declarations before `addDecl`.
+                      -- Run inside `withoutExporting (when := true)` matching `finishElab`, so private local
+                      -- constants are visible to `curEnv.contains` and equation realizations see unexposed bodies.
+                      withoutExporting (when := true) do
+                        let auxSet : Std.HashSet Name := saved.auxNames.foldl (init := {}) (·.insert ·)
+                        let curEnv ← getEnv
+                        let collectMissing (e : Expr) (acc : Array Name × Std.HashSet Name) :
+                            Array Name × Std.HashSet Name :=
+                          e.foldConsts acc fun c (arr, s) =>
+                            if c == header.declName || auxSet.contains c || s.contains c ||
+                                curEnv.contains (skipRealize := true) c then
+                              (arr, s)
+                            else
+                              (arr.push c, s.insert c)
+                        let mut ms : Array Name × Std.HashSet Name := (#[], {})
+                        -- First replay all realized constants that `finishElab` originally realized
+                        -- (preserving the exact `.olean` / `.ir` realized-constant set so downstream
+                        -- module-level cutoff never sees spurious dropped realizations!).
+                        for rn in saved.realizedNames do
+                          if !ms.2.contains rn && !curEnv.contains (skipRealize := true) rn then
+                            ms := (ms.1.push rn, ms.2.insert rn)
+                        for ci in auxInfos do
+                          ms := collectMissing ci.type ms
+                          match ci with
+                          | .thmInfo av => ms := collectMissing av.value ms
+                          | .defnInfo dv => ms := collectMissing dv.value ms
+                          | _ => pure ()
+                        ms := collectMissing oldVal.value ms
+                        for c in ms.1 do
+                          unless (← getEnv).containsOnBranch c do
+                            executeReservedNameAction c
+                          if !(← getEnv).containsOnBranch c then
+                            match c with
+                            | .str p s =>
+                              if s.startsWith "_sparseCasesOn" || s.startsWith "_arg_pusher" then
+                                executeReservedNameAction p
+                                if !(← getEnv).containsOnBranch c then
+                                  if let .str pp _ := p then
+                                    if ← Meta.isMatcher pp then
+                                      discard <| Meta.Match.getEquationsFor pp
+                              else if (s.startsWith "eq_" || s == "splitter") then
+                                if ← Meta.isMatcher p then
+                                  discard <| Meta.Match.getEquationsFor p
+                            | _ => pure ()
+                          if !(← getEnv).containsOnBranch c then
+                            withExporting (isExporting := !isPrivateName c) <| executeReservedNameAction c
+                          unless (← getEnv).containsOnBranch c do
+                            throwError "failed to realize referenced constant {c}"
+                        for ci in auxInfos do
+                          match ci with
+                          | .thmInfo av =>
+                            addDecl (.thmDecl {
+                              name := av.name, levelParams := av.levelParams
+                              type := av.type, value := av.value, all := av.all
+                            })
+                          | .defnInfo dv =>
+                            addDecl (.defnDecl {
+                              name := dv.name, levelParams := dv.levelParams
+                              type := dv.type, value := dv.value
+                              hints := dv.hints, safety := dv.safety, all := dv.all
+                            })
+                          | _ => throwError "unexpected aux constant kind"
+                        for u in saved.extraModUses do
+                          withExporting (isExporting := u.isExported) <| recordExtraModUse u.module u.isMeta
+                        let cachedPreDef : PreDefinition := {
+                          ref := header.ref
+                          kind := header.kind
+                          levelParams := sigLevelParams
+                          modifiers := header.modifiers
+                          declName := header.declName
+                          binders := view.binders
+                          type := sigType
+                          value := oldVal.value
+                          termination := TerminationHints.none
+                        }
+                        addNonRec docCtx cachedPreDef (isRecursive := saved.isRec) (abstractProofs := false)
+                      withHeaderSecVars (check := false) vars sc #[header] fun secVars => do
+                        forallBoundedTelescope header.type header.numParams (cleanupAnnotations := true) fun xs _ => do
+                          withSaveInfoContext do
+                            for h : i in *...header.binderIds.size do
+                              addLocalVarInfo header.binderIds[i] xs[header.numParams - header.binderIds.size + i]!
+                            let bodyVal := oldVal.value.beta (secVars ++ xs)
+                            pushInfoLeaf <| mkBodyInfo header.value (some bodyVal)
+                      ProofCache.replayProofReads saved.reads
+                      let updated : ProofCache.SavedProofEntry := {
+                        saved with
+                        localConstNamesHash := localNamesHash
+                        localExtHashes := localExtHashes
+                      }
+                      ProofCache.newEntriesMutex.atomically (modify (·.push updated))
+                      ProofCache.reusedCountRef.modify (· + 1)
+                      reused := true
+                    catch ex =>
+                      if dbg then
+                        IO.eprintln s!"[proof-miss] {header.declName}: exception {← ex.toMessageData.toString}"
+                      setEnv async.asyncEnv
+                      reused := false
+                  else if dbg then
+                    IO.eprintln s!"[proof-miss] {header.declName}: auxInfos missing"
+              else if dbg then
+                IO.eprintln s!"[proof-miss] {header.declName}: sig mismatch"
+            else if dbg then
+              IO.eprintln s!"[proof-miss] {header.declName}: prevConsts missing"
+          else if dbg then
+            IO.eprintln s!"[proof-miss] {header.declName}: stxHash mismatch"
+        else if dbg then
+          IO.eprintln s!"[proof-miss] {header.declName}: not in preads"
       try
-        finishElab #[header]
+        if !reused then
+          let beforeMsgCount := (← getThe Core.State).messages.unreported.size
+          let beforeConstsSize := async.asyncEnv.localAsyncConstsSize
+          let beforeUses ← if proofReuseMeta?.isSome then ProofCache.getLocalExtraModUses async.asyncEnv else pure []
+          if proofReuseMeta?.isSome then
+            ProofCache.proofReadsBegin
+          try
+            finishElab #[header]
+          finally
+            if let some (stxHash, localNamesHash, localExtHashes, _) := proofReuseMeta? then
+              let capturedReads ← ProofCache.proofReadsEnd
+              let envAfter ← getEnv
+              let afterMsgCount := (← getThe Core.State).messages.unreported.size
+              if afterMsgCount == beforeMsgCount then
+                let declPrefix := privateToUserName header.declName
+                let addedConsts := envAfter.localAddedConstsSince beforeConstsSize
+                let mut hasMainThm := false
+                let mut ok := true
+                let isRec ← isRecursiveDefinition header.declName
+                let mut auxNames : Array Name := #[]
+                let mut realizedNames : Array Name := #[]
+                for ci in addedConsts do
+                  if ci.name == header.declName then
+                    match ci with
+                    | .thmInfo _ => hasMainThm := true
+                    | _ => ok := false
+                  else if declPrefix.isPrefixOf (privateToUserName ci.name) then
+                    let hasPublicRealizeSuffix := match ci.name with
+                      | .str _ s => s == "splitter" || s.startsWith "_sparseCasesOn" ||
+                                    s.startsWith "congr_eq_" || s == "else_eq"
+                      | _ => false
+                    if hasPublicRealizeSuffix then
+                      ok := false
+                    else
+                      match ci with
+                      | .thmInfo _ => auxNames := auxNames.push ci.name
+                      | .defnInfo dv =>
+                        if dv.all.length == 1 then auxNames := auxNames.push ci.name else ok := false
+                      | _ => ok := false
+                  else
+                    -- Realized constant outside `declPrefix` (e.g. `foo.eq_1`, `foo.match_1.splitter`).
+                    -- Skip sub-helpers (`_sparseCasesOn_*`, `_arg_pusher`, `else_eq`) generated automatically
+                    -- when their parent `.splitter`/`.congr_eq_*` is realized.
+                    let isSubHelper := match ci.name with
+                      | .str _ s => s.startsWith "_sparseCasesOn" || s.startsWith "_arg_pusher" || s == "else_eq"
+                      | _ => false
+                    if !isSubHelper then
+                      realizedNames := realizedNames.push ci.name
+                if hasMainThm && ok then
+                  let afterUses ← ProofCache.getLocalExtraModUses envAfter
+                  let mut newUses : Array ExtraModUse := #[]
+                  for u in afterUses do
+                    if !beforeUses.contains u then
+                      newUses := newUses.push u
+                  newUses := newUses.reverse
+                  let entry : ProofCache.SavedProofEntry := {
+                    declName := header.declName
+                    isRec := isRec
+                    stxHash := stxHash
+                    localConstNamesHash := localNamesHash
+                    localExtHashes := localExtHashes
+                    auxNames := auxNames
+                    realizedNames := realizedNames
+                    extraModUses := newUses
+                    reads := capturedReads
+                  }
+                  ProofCache.newEntriesMutex.atomically (modify (·.push entry))
       finally
         reportDiag
         -- must introduce node to fill `infoHole` with multiple info trees

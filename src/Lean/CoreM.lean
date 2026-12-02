@@ -547,7 +547,7 @@ def instantiateTypeLevelParams (c : ConstantVal) (us : List Level) : CoreM Expr 
   return r
 
 def instantiateValueLevelParams (c : ConstantInfo) (us : List Level) (allowOpaque := false) : CoreM Expr := do
-  if let some (us', r) := (← get).cache.instLevelValue.find? c.name then
+  if let some (us', r) := (← get).cache.instLevelValue.find? (observedRead .value c.name c.name) then
     if us == us' then
       return r
   unless c.hasValue (allowOpaque := allowOpaque) do
@@ -996,7 +996,7 @@ def compileDecls (decls : Array Name) (logErrors := true) : CoreM Unit := do
 where doCompile := do
   -- don't compile if kernel errored; should be converted into a task dependency when compilation
   -- is made async as well
-  if !decls.all (← getEnv).constants.contains then
+  if !decls.all (← getEnv).containsChecked then
     return
   withoutExporting do
     let state ← Core.saveState
