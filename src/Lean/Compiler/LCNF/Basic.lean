@@ -1262,10 +1262,10 @@ with avoiding unnecessary task blocks.
     (findInState? : σ → Name → Option α') : Option α' :=
   (env.getModuleIdxFor? declName).bind (fun modIdx =>
     -- non-meta defs with leanir
-    findAtSorted? (ext.getModuleIREntries env modIdx) declName <|>
+    findAtSorted? (ext.getModuleIREntriesForKey declName env modIdx) declName <|>
     -- meta defs with leanir and all defs without leanir
-    findAtSorted? (ext.getModuleEntries env modIdx) declName) <|>
+    findAtSorted? (ext.getModuleEntriesForKey declName env modIdx) declName) <|>
   -- In `leanir`, the current module has a module index, so we need to check the local state always
-  findInState? (ext.getState env) declName
+  findInState? (ext.getStateForKey declName env) declName
 
 end Lean.Compiler.LCNF

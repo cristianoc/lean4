@@ -5,6 +5,7 @@ on:
       - "master"
     tags:
       - "*"
+      - "!*-delta*"
   pull_request:
   merge_group:
   schedule:

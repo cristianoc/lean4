@@ -41,6 +41,7 @@ a swap go to the old table and are merely lost.
 */
 
 extern "C" lean_object * lean_imported_consts_find_entry_core(lean_obj_arg root, lean_obj_arg n);
+extern "C" lean_object * lean_imported_consts_find_origin_core(lean_obj_arg root, lean_obj_arg n);
 extern "C" lean_object * lean_imported_extra_consts_find_entry_core(lean_obj_arg root, lean_obj_arg n);
 
 namespace {
@@ -277,7 +278,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_imported_extra_consts_find_entry_cached
 
 extern "C" LEAN_EXPORT lean_obj_res lean_imported_consts_find_mod_idx_cached(
         b_lean_obj_arg cache, b_lean_obj_arg root, b_lean_obj_arg n) {
-    return find_cached<true>(cache, root, n, lean_imported_consts_find_entry_core);
+    return find_cached<true>(cache, root, n, lean_imported_consts_find_origin_core);
 }
 
 extern "C" LEAN_EXPORT lean_obj_res lean_imported_extra_consts_find_mod_idx_cached(

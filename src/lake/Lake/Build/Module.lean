@@ -13,6 +13,7 @@ import Lean.Elab.ParseImportsFast
 import Lake.Util.Proc
 import Lake.Build.Job.Register
 import Lake.Build.Common
+import Lake.Build.ReadTrace
 import Lake.Build.Target
 import Init.Omega
 
@@ -281,18 +282,20 @@ Otherwise, fetches it through the main build store.
     return cast (by simp) job
   else info.fetch
 
-partial def fetchTransImportArts
+partial def fetchTransImportArtsWithMeta
   (directImports : Array ModuleImport) (directArts : NameMap ImportArtifacts) (nonModule : Bool)
-: FetchM (NameMap ImportArtifacts) := do
+: FetchM (NameMap ImportArtifacts × NameSet) := do
   let snap ← getBuildStore
+  let directMeta : NameSet := directImports.foldl (init := {}) fun s imp =>
+    if imp.isMeta then s.insert imp.module else s
   let q ← directImports.foldrM (init := #[]) fun imp q => do
     let some mod := imp.module? | return q
     let input ← (← snap.fetch mod.input).await
     let importAll := strictOr nonModule imp.importAll
     return enqueue importAll imp.isMeta input q
-  walk snap directArts {} {} q
+  walk snap directArts {} directMeta q
 where
-  walk (snap : BuildStore)  s (allVisited metaVisited : NameSet) (q : Array TransImportEntry) := do
+  walk (snap : BuildStore) s (allVisited metaVisited : NameSet) (q : Array TransImportEntry) := do
     if h : 0 < q.size then
       let {mod, importAll, needsMeta} := q.back
       let q := q.pop
@@ -324,7 +327,7 @@ where
       let q := enqueue importAll needsMeta input q
       walk snap s allVisited metaVisited q
     else
-      return s
+      return (s, metaVisited)
   enqueue importAll needsMeta input q :=
     input.imports.foldr (init := q) fun imp q =>
       if let some mod := imp.module? then
@@ -335,6 +338,11 @@ where
           q.push {mod, importAll, needsMeta}
         else q
       else q
+
+def fetchTransImportArts
+  (directImports : Array ModuleImport) (directArts : NameMap ImportArtifacts) (nonModule : Bool)
+: FetchM (NameMap ImportArtifacts) :=
+  (·.1) <$> fetchTransImportArtsWithMeta directImports directArts nonModule
 
 def ModuleImportInfo.nil (modName : Name) : ModuleImportInfo where
   directArts := {}
@@ -716,8 +724,21 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
     addPureTrace mod.name "Module.name"
     addPureTrace mod.pkg.id? "Package.id?"
     addPureTrace mod.leanArgs "Module.leanArgs"
+    let trace ← getTrace
+    let readOwnInputs? ← do
+      if !recordReadsEnabled || (← IO.getEnv "LAKE_READ_CUTOFF") != some "1" ||
+          trace.inputs[0]?.map (·.hash) != some depTrace.hash ||
+          Compiler.compiler.postponeCompile.get leanOptions.toOptions ||
+          !dynlibs.isEmpty || !plugins.isEmpty ||
+          !mod.weakLeanArgs.isEmpty || !mod.leanArgs.isEmpty || Lean.Internal.hasLLVMBackend () then
+        pure none
+      else
+        -- The first input is the extra dependencies mixed with the import trace.
+        let own := trace.inputs.extract 1 trace.inputs.size |>.foldl
+          (init := extraDepJob.getTrace.hash) fun h t => h.mix t.hash
+        pure (some (own.mix (← toolchainReadEffects (← getLeanInstall)).hash))
     return {
-      trace := ← getTrace
+      readOwnInputs?, trace
       srcFile := input.path
       srcMTime := input.trace.mtime
       isModule := input.header.isModule
@@ -750,10 +771,10 @@ public def Module.depHashFacetConfig : ModuleFacetConfig depHashFacet :=
 public def Module.depsFacetConfig : ModuleFacetConfig depsFacet :=
   mkFacetJobConfig fun mod => (·.toOpaque) <$> mod.presetup.fetch
 
-def mkModuleSetup (mod : Module) (presetup : ModulePreSetup) : FetchM ModuleSetup := do
-  let importArts ← fetchTransImportArts
+def mkModuleSetupWithMeta (mod : Module) (presetup : ModulePreSetup) : FetchM (ModuleSetup × NameSet) := do
+  let (importArts, metaImports) ← fetchTransImportArtsWithMeta
     presetup.directImports presetup.directImportArts !presetup.isModule
-  return {
+  return ({
     name := mod.name
     isModule := presetup.isModule
     package? := mod.pkg.id?
@@ -762,7 +783,10 @@ def mkModuleSetup (mod : Module) (presetup : ModulePreSetup) : FetchM ModuleSetu
     dynlibs := presetup.dynlibs.map (·.path)
     plugins := presetup.plugins.map (·.path)
     options := presetup.leanOptions
-  }
+  }, metaImports)
+
+def mkModuleSetup (mod : Module) (presetup : ModulePreSetup) : FetchM ModuleSetup :=
+  (·.1) <$> mkModuleSetupWithMeta mod presetup
 
 /-- Recursively compute the contents of a `setup.json` for the module. -/
 def Module.recFetchSetup (mod : Module) : FetchM (Job ModuleSetup) := ensureJob do
@@ -1154,21 +1178,95 @@ def Module.recBuildLtar (self : Module) : FetchM (Job FilePath) := do
 public def Module.ltarFacetConfig : ModuleFacetConfig ltarFacet :=
   mkFacetJobConfig recBuildLtar
 
+structure RecordedArtifacts where
+  arts : ModuleOutputArtifacts
+  reads? : Option ModuleReadTrace
+
+instance : ToOutputJson RecordedArtifacts where
+  toOutputJson r := Id.run do
+    let json := toJson r.arts.descrs
+    if let some reads := r.reads? then return json.setObjVal! "moduleReadsV4" (toJson reads)
+    return json
+
 def Module.buildLean
   (mod : Module) (presetup : ModulePreSetup)
-: JobM ModuleOutputArtifacts := do buildAction (← getTrace) mod.traceFile do
-  let args := mod.weakLeanArgs ++ mod.leanArgs
-  let relSrcFile := relPathFrom mod.pkg.dir presetup.srcFile
-  let setup ← mkModuleSetup mod presetup
-  let arts := mod.mkArtifacts presetup.srcFile presetup.isModule
-  mod.clearOutputArtifacts
-  compileLeanModule presetup.srcFile relSrcFile setup mod.setupFile arts args
-    (← getLeanPath) (← getLean)
-  unless presetup.srcMTime == (← getMTime presetup.srcFile) do
-    error s!"module source file:\
-      \n   {presetup.srcFile}\
-      \nchanged since build began; rerun the build"
-  mod.computeArtifacts setup.isModule presetup.postponeCompile
+: JobM ModuleOutputArtifacts := do
+  -- Read prior module read trace BEFORE `buildAction` removes `mod.traceFile`.
+  let prior? : Option ModuleReadTrace ← do
+    if presetup.readOwnInputs?.isSome && (← IO.getEnv "LAKE_PROOF_CACHE") != some "0" then
+      match (← readTraceFile mod.traceFile) with
+      | .ok previous =>
+        match previous.outputs?.bind fun o => (o.getObjValAs? ModuleReadTrace "moduleReadsV4").toOption with
+        | some p => pure (some p)
+        | none => pure none
+      | _ => pure none
+    else pure none
+  let result : RecordedArtifacts ← buildAction (← getTrace) mod.traceFile do
+    let args := mod.weakLeanArgs ++ mod.leanArgs
+    let relSrcFile := relPathFrom mod.pkg.dir presetup.srcFile
+    let (setup, metaImports) ← mkModuleSetupWithMeta mod presetup
+    let arts := mod.mkArtifacts presetup.srcFile presetup.isModule
+    let preadsFile := mod.oleanFile.addExtension "preads"
+    let pdiffFile := mod.oleanFile.addExtension "pdiff"
+    let prevBaseStr := mod.oleanFile.toString ++ ".prev"
+    let prevOlean : FilePath := prevBaseStr
+    let prevServer : FilePath := prevBaseStr ++ ".server"
+    let prevPriv : FilePath := prevBaseStr ++ ".private"
+    let prevPreads : FilePath := prevBaseStr ++ ".preads"
+    let mut useProofCache := false
+    if presetup.readOwnInputs?.isSome && (← IO.getEnv "LAKE_PROOF_CACHE") != some "0" then
+      if (← mod.oleanFile.pathExists) && (← preadsFile.pathExists) then
+        let idxDir := mod.pkg.buildDir / "readidx"
+        if ← prepareProofDiff? idxDir setup.importArts prior? pdiffFile setup.isModule metaImports then
+          let moveIfExists (src dst : FilePath) : IO Unit := do
+            removeFileIfExists dst
+            if ← src.pathExists then IO.FS.rename src dst
+          moveIfExists mod.oleanFile prevOlean
+          moveIfExists mod.oleanServerFile prevServer
+          moveIfExists mod.oleanPrivateFile prevPriv
+          moveIfExists preadsFile prevPreads
+          useProofCache := true
+    mod.clearOutputArtifacts
+    if presetup.readOwnInputs?.isSome then
+      removeFileIfExists (mod.oleanFile.addExtension "reads")
+      removeFileIfExists preadsFile
+    let extraEnv : Array (String × Option String) :=
+      if useProofCache then
+        #[("LEAN_PROOF_CACHE", some prevBaseStr), ("LEAN_PROOF_DIFF", some pdiffFile.toString)]
+      else #[]
+    try
+      compileLeanModule presetup.srcFile relSrcFile setup mod.setupFile arts args
+        (← getLeanPath) (← getLean) extraEnv
+    finally
+      if useProofCache then
+        removeFileIfExists pdiffFile
+        if ← mod.oleanFile.pathExists then
+          removeFileIfExists prevOlean
+          removeFileIfExists prevServer
+          removeFileIfExists prevPriv
+          removeFileIfExists prevPreads
+        else
+          let restoreIfExists (src dst : FilePath) : IO Unit := do
+            if ← src.pathExists then
+              removeFileIfExists dst
+              IO.FS.rename src dst
+          restoreIfExists prevOlean mod.oleanFile
+          restoreIfExists prevServer mod.oleanServerFile
+          restoreIfExists prevPriv mod.oleanPrivateFile
+          restoreIfExists prevPreads preadsFile
+    unless presetup.srcMTime == (← getMTime presetup.srcFile) do
+      error s!"module source file:\
+        \n   {presetup.srcFile}\
+        \nchanged since build began; rerun the build"
+    let arts ← mod.computeArtifacts setup.isModule presetup.postponeCompile
+    let reads? ← match presetup.readOwnInputs? with
+      | some own =>
+        let idxDir := mod.pkg.buildDir / "readidx"
+        recordModuleReadTrace? idxDir own mod.oleanFile arts.olean.hash
+          (mod.oleanFile.addExtension "reads") setup.importArts setup.isModule metaImports
+      | none => pure none
+    return ⟨arts, reads?⟩
+  return result.arts
 
 def  adjustMTime (arts : ModuleOutputArtifacts) (traceFile : FilePath) : JobM ModuleOutputArtifacts := do
   match (← getMTime traceFile |>.toBaseIO) with
@@ -1182,6 +1280,35 @@ def  adjustMTime (arts : ModuleOutputArtifacts) (traceFile : FilePath) : JobM Mo
 inductive ModuleFetchState
 | complete (arts : ModuleOutputArtifacts)
 | incomplete (savedTrace : SavedTrace) (ltar? : Option Artifact)
+
+def Module.keepByReads? (mod : Module) (presetup : ModulePreSetup)
+    (depTrace : BuildTrace) (saved : SavedTrace) : JobM (Option ModuleOutputArtifacts) := do
+  let some own := presetup.readOwnInputs? | return none
+  let .ok previous := saved | return none
+  if previous.depHash == depTrace.hash || previous.synthetic then return none
+  if previous.log.entries.any (fun e => e.level == .warning || e.level == .error) then return none
+  let some output := previous.outputs? | return none
+  let .ok prior := output.getObjValAs? ModuleReadTrace "moduleReadsV4" | return none
+  if prior.ownInputs != own || !(← mod.checkArtifactsExist presetup.isModule presetup.postponeCompile) then return none
+  let start ← IO.monoMsNow
+  let (setup, metaImports) ← mkModuleSetupWithMeta mod presetup
+  let idxDir := mod.pkg.buildDir / "readidx"
+  let some reads ← checkModuleReadTrace? idxDir own (mod.oleanFile.addExtension "reads")
+      setup.importArts (presetup.directImports.map (·.toImport)) prior setup.isModule metaImports
+    | logVerbose s!"recorded reads changed for {mod.name} ({(← IO.monoMsNow) - start}ms)"
+      return none
+  let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile
+  let descrs := toJson arts.descrs
+  let strip (j : Json) := (j.setObjVal! "moduleReadsV4" .null).setObjVal! "ltar" .null
+  if strip output != strip descrs then return none
+  unless presetup.srcMTime == (← getMTime presetup.srcFile) do
+    error s!"{presetup.srcFile}: source changed since build began; rerun the build"
+  let out := descrs.setObjVal! "moduleReadsV4" (toJson reads)
+  writeBuildTrace mod.traceFile depTrace out previous.log
+  updateAction .replay
+  previous.log.replay
+  logVerbose s!"kept {mod.name} by recorded reads ({(← IO.monoMsNow) - start}ms)"
+  return some arts
 
 /--
 Recursively build a Lean module.
@@ -1250,6 +1377,7 @@ where
     have : GetMTime Module := ⟨(·.getMTime presetup.isModule presetup.postponeCompile)⟩
     have : CheckExists Module := ⟨(·.checkExists presetup.isModule presetup.postponeCompile)⟩
     let savedTrace ← readTraceFile mod.traceFile
+    if let some arts ← mod.keepByReads? presetup depTrace savedTrace then return arts
     if (← mod.pkg.isArtifactCacheWritable) then
       let restore ← mod.pkg.restoreAllArtifacts
       match (← fetchFromCache? presetup savedTrace restore) with

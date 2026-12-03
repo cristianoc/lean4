@@ -177,6 +177,10 @@ protected unsafe def init {γ} (df : Def γ) (attrDeclName : Name := by exact de
 def getEntries {γ} (attr : KeyedDeclsAttribute γ) (env : Environment) (key : Name) : List (AttributeEntry γ) :=
   let s := attr.ext.getState env
   let attrs := s.table.findD key []
+  -- Imported entries carry closures evaluated during import, before the command starts.
+  let attrs := if recordReadsEnabled then
+    attrs.map fun e => if e.isBuiltin then e else observedRead .executable e.declName e
+  else attrs
   if s.erased.isEmpty then
     attrs
   else

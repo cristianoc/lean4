@@ -13,6 +13,31 @@ import Init.Data.ToString.Macro
 public section
 
 namespace Lean
+
+private unsafe def recordReadsEnabledImpl : Bool := unsafeBaseIO do
+  return (← IO.getEnv "LEAN_RECORD_READS") == some "1"
+
+/-- Enable command-indexed environment read tracing in the batch frontend. -/
+@[implemented_by recordReadsEnabledImpl] opaque recordReadsEnabled : Bool := false
+
+/-- Tags in a batch frontend read record. The native kernel emits tags 5 through 7. -/
+inductive CommandReadKind where
+  | presence | signature | info | value | extensionState | kernelLookup | kernelUnfold | declared
+  | constantMap | executable | nativeProof | instanceClass | simpSet | mapEntry | nativeParserData | importInitializer | nativeModuleInitializer | moduleEntries
+  | persistentState | axiomEntry | axiomWalk | serializedLint | extensionReplay | specializationReplayKey | constantNameSuffix | extensionExport | importConflictSignature
+
+@[extern "lean_record_read"]
+private opaque observedCore {α : Type} (kind : CommandReadKind) (n : @& Name) (x : α) : α := x
+
+@[extern "lean_record_map_entry"]
+private opaque observedMapEntryCore {α : Type} (extName : @& Name) (key : @& Name) (x : α) : α := x
+
+@[inline] def observedRead {α : Type} (kind : CommandReadKind) (n : Name) (x : α) : α :=
+  if recordReadsEnabled then observedCore kind n x else x
+
+@[inline] def observedMapEntry {α : Type} (extName : Name) (key : Name) (x : α) : α :=
+  if recordReadsEnabled then observedMapEntryCore extName key x else x
+
 /--
 Reducibility hints guide the kernel's *lazy delta reduction* strategy. When the kernel encounters a
 definitional equality constraint
@@ -458,9 +483,9 @@ of theorems and opaque declarations are also returned.
 -/
 def value? (info : ConstantInfo) (allowOpaque := false) : Option Expr :=
   match info with
-  | .defnInfo {value, ..}   => some value
-  | .thmInfo  {value, ..}   => if allowOpaque then some value else none
-  | .opaqueInfo {value, ..} => if allowOpaque then some value else none
+  | .defnInfo {name, value, ..}   => some (observedRead .value name value)
+  | .thmInfo  {name, value, ..}   => if allowOpaque then some (observedRead .value name value) else none
+  | .opaqueInfo {name, value, ..} => if allowOpaque then some (observedRead .value name value) else none
   | _                       => none
 
 /--
@@ -481,9 +506,9 @@ of theorems and opaque declarations are also returned.
 -/
 def value! (info : ConstantInfo) (allowOpaque := false) : Expr :=
   match info with
-  | .defnInfo {value, ..}   => value
-  | .thmInfo  {value, ..}   => if allowOpaque then value else panic! "declaration with value expected"
-  | .opaqueInfo {value, ..} => if allowOpaque then value else panic! "declaration with value expected"
+  | .defnInfo {name, value, ..}   => observedRead .value name value
+  | .thmInfo  {name, value, ..}   => if allowOpaque then observedRead .value name value else panic! "declaration with value expected"
+  | .opaqueInfo {name, value, ..} => if allowOpaque then observedRead .value name value else panic! "declaration with value expected"
   | _                       => panic! s!"declaration with value expected, but {info.name} has none"
 
 def hints : ConstantInfo → ReducibilityHints

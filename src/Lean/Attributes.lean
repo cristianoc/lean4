@@ -262,8 +262,8 @@ def setTag  [Monad m] [MonadError m] [MonadEnv m] (attr : TagAttribute) (decl : 
 
 def hasTag (attr : TagAttribute) (env : Environment) (decl : Name) : Bool :=
   match env.getModuleIdxFor? decl with
-  | some modIdx => containsSortedName (attr.ext.getModuleEntries env modIdx) decl
-  | none        => (attr.ext.getState (asyncDecl := decl) env).contains decl
+  | some modIdx => containsSortedName (attr.ext.getModuleEntriesForKey decl env modIdx) decl
+  | none        => (attr.ext.getStateForKey decl (asyncDecl := decl) env).contains decl
 
 end TagAttribute
 
@@ -344,14 +344,15 @@ def getParamFromExt? [Inhabited α]
     (preserveOrder : Bool) (env : Environment) (decl : Name) : Option α :=
   match env.getModuleIdxFor? decl with
   | some modIdx =>
+    let entries := ext.getModuleEntriesForKey decl env modIdx
     let entry? := if preserveOrder then
-      findByName? (ext.getModuleEntries env modIdx) decl
+      findByName? entries decl
     else
-      (ext.getModuleEntries env modIdx).binSearch (decl, default) (fun a b => Name.quickLt a.1 b.1)
+      entries.binSearch (decl, default) (fun a b => Name.quickLt a.1 b.1)
     match entry? with
     | some (_, val) => some val
     | none          => none
-  | none        => (ext.getState env).2.find? decl
+  | none        => (ext.getStateForKey decl env).2.find? decl
 
 def getParam? [Inhabited α] (attr : ParametricAttribute α) (env : Environment) (decl : Name) : Option α :=
   getParamFromExt? attr.ext attr.preserveOrder env decl
@@ -425,10 +426,10 @@ namespace EnumAttributes
 def getValue [Inhabited α] (attr : EnumAttributes α) (env : Environment) (decl : Name) : Option α :=
   match env.getModuleIdxFor? decl with
   | some modIdx =>
-    match (attr.ext.getModuleEntries env modIdx).binSearch (decl, default) (fun a b => Name.quickLt a.1 b.1) with
+    match (attr.ext.getModuleEntriesForKey decl env modIdx).binSearch (decl, default) (fun a b => Name.quickLt a.1 b.1) with
     | some (_, val) => some val
     | none          => none
-  | none        => (attr.ext.getState (asyncDecl := decl) env).find? decl
+  | none        => (attr.ext.getStateForKey decl (asyncDecl := decl) env).find? decl
 
 def setValue (attrs : EnumAttributes α) (env : Environment) (decl : Name) (val : α) : Except String Environment := do
   let pfx := s!"Internal error calling `{attrs.ext.name}.setValue` for `{decl}`"

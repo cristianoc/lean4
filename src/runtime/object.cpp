@@ -750,8 +750,22 @@ extern "C" LEAN_EXPORT void lean_mark_mt(object * o) {
 
 LEAN_THREAD_PTR(lean_task_object, g_current_task_object);
 
+static thread_local size_t g_read_command = SIZE_MAX;
+struct read_task_imp : lean_task_imp { size_t command; };
+static bool const g_read_tasks = [] {
+    auto flag = getenv("LEAN_RECORD_READS");
+    return flag && strcmp(flag, "1") == 0;
+}();
+
+extern "C" LEAN_EXPORT size_t lean_read_command() { return g_read_command; }
+extern "C" LEAN_EXPORT object * lean_record_command_pos(size_t pos) {
+    g_read_command = pos;
+    return box(0);
+}
+
 static lean_task_imp * alloc_task_imp(obj_arg c, unsigned prio, bool keep_alive) {
-    lean_task_imp * imp = (lean_task_imp*)lean_alloc_small_object(sizeof(lean_task_imp));
+    lean_task_imp * imp = (lean_task_imp*)lean_alloc_small_object(g_read_tasks ? sizeof(read_task_imp) : sizeof(lean_task_imp));
+    if (g_read_tasks) static_cast<read_task_imp *>(imp)->command = g_read_command;
     imp->m_closure     = c;
     imp->m_head_dep    = nullptr;
     imp->m_next_dep    = nullptr;
@@ -917,7 +931,12 @@ class task_manager {
             object * c = imp->m_closure;
             imp->m_closure = nullptr;
             lock.unlock();
-            v = lean_apply_1(c, box(0));
+            if (g_read_tasks) {
+                flet<size_t> scope_command(g_read_command, static_cast<read_task_imp *>(imp)->command);
+                v = lean_apply_1(c, box(0));
+            } else {
+                v = lean_apply_1(c, box(0));
+            }
             // If deactivation was delayed by `m_keep_alive`, deactivate after the final execution (`v != nulltpr`)
             if (v != nullptr && imp->m_keep_alive) {
                 lean_dec_ref((lean_object*)t);

@@ -148,10 +148,10 @@ private def findInterpDecl (env : Environment) (declName : Name) : Option Decl :
   match env.getModuleIdxFor? declName with
   | some modIdx =>
     -- `meta import/import all` and additional server-mode IR
-    findAtSorted? (declMapExt.getModuleIREntries env modIdx) declName <|>
+    findAtSorted? (declMapExt.getModuleIREntriesForKey declName env modIdx) declName <|>
     -- (closure of) `meta def`; will report `.extern`s for other `def`s so needs to come second
-    findAtSorted? (declMapExt.getModuleEntries env modIdx) declName
-  | none => declMapExt.getState env |>.find? declName
+    findAtSorted? (declMapExt.getModuleEntriesForKey declName env modIdx) declName
+  | none => (declMapExt.getStateForKey declName env).2.find? declName
 
 /-- Like ``findInterpDecl env (declName ++ `_boxed)`` but with optimized negative lookup. -/
 @[export lean_ir_find_env_decl_boxed]
@@ -165,9 +165,9 @@ private def findInterpDeclBoxed (env : Environment) (declName : Name) : Option D
   -- not a local declaration.
   match env.getModuleIdxFor? declName with
   | some modIdx =>
-    findAtSorted? (declMapExt.getModuleIREntries env modIdx) boxed <|>
-    findAtSorted? (declMapExt.getModuleEntries env modIdx) boxed
-  | none => declMapExt.getState env |>.find? boxed
+    findAtSorted? (declMapExt.getModuleIREntriesForKey boxed env modIdx) boxed <|>
+    findAtSorted? (declMapExt.getModuleEntriesForKey boxed env modIdx) boxed
+  | none => (declMapExt.getStateForKey boxed env).2.find? boxed
 
 @[export lean_has_compile_error]
 private def hasCompileError (env : Environment) (constName : Name) : Bool :=

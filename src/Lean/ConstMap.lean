@@ -17,7 +17,7 @@ namespace ImportedConsts
 @[export lean_imported_consts_find_entry_core]
 def findEntryCore (t : ImportedConsts ConstantInfo) (n : Name) :
     Option (ConstantInfo × Nat) :=
-  t.findEntry? n
+  t.findEntryForCache n
 
 /-- `findExtraEntryCachedImpl` for `constants.map₁`. -/
 @[extern "lean_imported_consts_find_entry_cached"]
@@ -43,7 +43,7 @@ opaque findConstModIdxCachedImpl (cache? : @& Option LookupCache)
 
 @[inherit_doc findConstEntryCached?, inline]
 public def findConstModIdxCached? (t : ImportedConsts ConstantInfo) (n : Name) : Option Nat :=
-  match findConstModIdxCachedImpl t.cache? t n with
+  match findConstModIdxCachedImpl t.cache? t (observedRead .presence n n) with
   | 0 => none
   | i + 1 => some i
 
@@ -63,17 +63,22 @@ public instance : Inhabited ConstMap := ⟨{}⟩
 
 namespace ConstMap
 
-public def find? (m : ConstMap) (n : Name) : Option ConstantInfo :=
+@[inline] public def findNoRecord? (m : ConstMap) (n : Name) : Option ConstantInfo :=
   m.map₂.find? n <|> m.map₁.findConstCached? n
+
+public def find? (m : ConstMap) (n : Name) : Option ConstantInfo :=
+  m.findNoRecord? (observedRead .info n n)
 
 /--
 Similar to `find?`, but searches the imported constants first. So, the result is correct only if
 imported constants are never overwritten.
 -/
 public def find?' (m : ConstMap) (n : Name) : Option ConstantInfo :=
+  let n := observedRead .info n n
   m.map₁.findConstCached? n <|> m.map₂.find? n
 
 public def contains (m : ConstMap) (n : Name) : Bool :=
+  let n := observedRead .presence n n
   m.map₂.contains n || (m.map₁.findConstCached? n).isSome
 
 public def insert (m : ConstMap) (n : Name) (v : ConstantInfo) : ConstMap :=

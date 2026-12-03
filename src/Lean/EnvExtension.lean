@@ -241,8 +241,8 @@ def tag (ext : TagDeclarationExtension) (env : Environment) (declName : Name) : 
 def isTagged (ext : TagDeclarationExtension) (env : Environment) (declName : Name)
     (asyncMode := ext.toEnvExtension.asyncMode) : Bool :=
   match env.getModuleIdxFor? declName with
-  | some modIdx => containsSortedName (ext.getModuleEntries env modIdx) declName
-  | none        => (ext.getState (asyncMode := asyncMode) (asyncDecl := declName) env).contains declName
+  | some modIdx => containsSortedName (ext.getModuleEntriesForKey declName env modIdx) declName
+  | none        => (ext.getStateForKey declName (asyncMode := asyncMode) (asyncDecl := declName) env).2.contains declName
 
 end TagDeclarationExtension
 
@@ -280,6 +280,11 @@ def mkMapDeclarationExtension (name : Name := by exact decl_name%)
 
 namespace MapDeclarationExtension
 
+/-- Record a map operation whose result depends only on the named entry. -/
+def forEntryKey (ext : MapDeclarationExtension α) (key : Name) : MapDeclarationExtension α :=
+  if recordReadsEnabled then ⟨ext.toPersistentEnvExtension.forEntryKey key⟩
+  else ext
+
 /--
 Adds the entry for `declName`. Entries are write-once: facts derived from an entry, such as cached
 type class resolution results, assume it never changes. `allowOverwrite` permits replacing an
@@ -306,15 +311,15 @@ def find? [Inhabited α] (ext : MapDeclarationExtension α) (env : Environment) 
     (asyncMode := ext.toEnvExtension.asyncMode) (level := OLeanLevel.exported) : Option α :=
   match env.getModuleIdxFor? declName with
   | some modIdx =>
-    match findSortedByName? (ext.getModuleEntries (level := level) env modIdx) declName with
+    match findSortedByName? (ext.getModuleEntriesForKey declName (level := level) env modIdx) declName with
     | some e => some e.2
     | none   => none
-  | none => (ext.getState (asyncMode := asyncMode) (asyncDecl := declName) env).find? declName
+  | none => (ext.getStateForKey declName (asyncMode := asyncMode) (asyncDecl := declName) env).find? declName
 
 def contains [Inhabited α] (ext : MapDeclarationExtension α) (env : Environment) (declName : Name)
     (asyncMode := ext.toEnvExtension.asyncMode) : Bool :=
   match env.getModuleIdxFor? declName with
-  | some modIdx => (findSortedByName? (ext.getModuleEntries env modIdx) declName).isSome
-  | none        => (ext.getState (asyncMode := asyncMode) (asyncDecl := declName) env).contains declName
+  | some modIdx => (findSortedByName? (ext.getModuleEntriesForKey declName env modIdx) declName).isSome
+  | none        => (ext.getStateForKey declName (asyncMode := asyncMode) (asyncDecl := declName) env).contains declName
 
 end MapDeclarationExtension

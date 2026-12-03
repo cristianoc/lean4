@@ -203,10 +203,10 @@ private unsafe def runInitAttrForMod
       let initializedRuntime ← pure initRuntime <&&> runModInit (phases := .runtime) mod.module pkg?
       let initializedComptime ← runModInit (phases := .comptime) mod.module pkg?
       if initializedRuntime || initializedComptime then
-        return false
+        return observedRead .nativeModuleInitializer mod.module false
     else
       if (← runModInit (phases := .all) mod.module pkg?) then
-        return false
+        return observedRead .nativeModuleInitializer mod.module false
   markNonNativeModule mod.module
 
   -- As `[init]` decls can have global side effects, ensure we run them at most once,
@@ -224,6 +224,10 @@ private unsafe def runInitAttrForMod
   for (decl, initDecl) in modEntries do
     if !initRuntime && getIRPhases env decl == .runtime then
       continue
+    let initializer := if initDecl.isAnonymous then decl else initDecl
+    let decl := if recordReadsEnabled then
+      observedRead .importInitializer (.str initializer mod.module.toString) decl
+    else decl
     if initDecl.isAnonymous then
         -- Don't check `meta` again as it would not respect `Elab.inServer`
       let initFn ← IO.ofExcept <| env.evalConst (checkMeta := false) (IO Unit) opts decl

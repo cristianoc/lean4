@@ -865,6 +865,380 @@ which will be computed in the resulting `Job` before building.
       compileO oFile srcFile (weakArgs ++ traceArgs) compiler
     return art.path
 
+def isCIdentStart (b : UInt8) : Bool :=
+  (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+
+def isCIdentCont (b : UInt8) : Bool :=
+  isCIdentStart b || (b >= 48 && b <= 57)
+
+def countCBraces (s : String) : Int := Id.run do
+  let bs := s.toUTF8
+  let mut d : Int := 0
+  let mut inStr := false
+  let mut esc := false
+  for i in [:bs.size] do
+    let b := bs[i]!
+    if esc then
+      esc := false
+    else if b == 92 && inStr then -- '\\'
+      esc := true
+    else if b == 34 then -- '"'
+      inStr := !inStr
+    else if !inStr then
+      if b == 123 then d := d + 1 -- '{'
+      else if b == 125 then d := d - 1 -- '}'
+  return d
+
+/-- Extract the last C identifier occurring before byte position `limit` (ignoring `[...]` suffixes). -/
+def lastCIdentBefore (bs : ByteArray) (limit : Nat) : Option String := Id.run do
+  let mut i := limit
+  -- Skip trailing whitespace, ';', and `[...]`
+  while i > 0 do
+    let b := bs[i - 1]!
+    if b == 32 || b == 9 || b == 13 || b == 10 || b == 59 then
+      i := i - 1
+    else if b == 93 then -- ']'
+      let mut depth : Nat := 1
+      i := i - 1
+      while i > 0 && depth > 0 do
+        let c := bs[i - 1]!
+        if c == 93 then depth := depth + 1
+        else if c == 91 then depth := depth - 1
+        i := i - 1
+    else
+      break
+  let endPos := i
+  while i > 0 && isCIdentCont bs[i - 1]! do
+    i := i - 1
+  if i < endPos && isCIdentStart bs[i]! then
+    return String.fromUTF8? (bs.extract i endPos)
+  return none
+
+def findByte (bs : ByteArray) (target : UInt8) (start : Nat := 0) : Option Nat := Id.run do
+  for i in [start:bs.size] do
+    if bs[i]! == target then return some i
+  return none
+
+def hasByteBefore (bs : ByteArray) (target : UInt8) (limit : Nat) : Bool := Id.run do
+  for i in [:Nat.min limit bs.size] do
+    if bs[i]! == target then return true
+  return false
+
+def extractDeclIdent? (line : String) : Option String :=
+  if line.startsWith "#" then none
+  else
+  let bs := line.toUTF8
+  match findByte bs 61 with -- '='
+  | some eqPos =>
+    match findByte bs 40 with -- '('
+    | some lpPos =>
+      if lpPos < eqPos then lastCIdentBefore bs lpPos
+      else lastCIdentBefore bs eqPos
+    | none => lastCIdentBefore bs eqPos
+  | none =>
+    match findByte bs 40 with -- '('
+    | some lpPos => lastCIdentBefore bs lpPos
+    | none => lastCIdentBefore bs bs.size
+
+def collectCIdents (fns : Array String) : Std.HashSet String := Id.run do
+  let mut ids : Std.HashSet String := Std.HashSet.emptyWithCapacity 4096
+  for fn in fns do
+    let bs := fn.toUTF8
+    let mut i : Nat := 0
+    while i < bs.size do
+      let b := bs[i]!
+      if b == 34 then -- skip string literal
+        i := i + 1
+        while i < bs.size do
+          let c := bs[i]!
+          i := i + 1
+          if c == 92 then i := i + 1
+          else if c == 34 then break
+      else if isCIdentStart b then
+        let start := i
+        i := i + 1
+        while i < bs.size && isCIdentCont bs[i]! do
+          i := i + 1
+        if i - start >= 2 then
+          if let some s := String.fromUTF8? (bs.extract start i) then
+            ids := ids.insert s
+      else
+        i := i + 1
+  return ids
+
+def splitLinesRaw (s : String) : Array String := Id.run do
+  let bs := s.toUTF8
+  let mut out : Array String := #[]
+  let mut start : Nat := 0
+  for i in [:bs.size] do
+    if bs[i]! == 10 then
+      out := out.push (String.fromUTF8! (bs.extract start i))
+      start := i + 1
+  if start <= bs.size then
+    out := out.push (String.fromUTF8! (bs.extract start bs.size))
+  return out
+
+def firstLineOf (s : String) : String :=
+  let bs := s.toUTF8
+  match findByte bs 10 with
+  | some nl => String.fromUTF8! (bs.extract 0 nl)
+  | none => s
+
+def tryCompileShardedO (oFile srcFile : FilePath) (args : Array String)
+    (compiler : FilePath) : IO Bool := do
+  unless Platform.isOSX || Platform.isLinux do return false
+  unless srcFile.extension == some "c" do return false
+  unless args.contains "-DLEAN_EXPORTING" do return false
+  let md ← srcFile.metadata
+  if md.byteSize < 1000000 then return false
+  let text ← IO.FS.readFile srcFile
+  let lines := splitLinesRaw text
+  let mut startIdx? : Option Nat := none
+  for i in [:lines.size] do
+    if lines[i]! == "extern \"C\" {" then
+      let next := if lines[i + 1]? == some "#endif" then i + 2 else i + 1
+      startIdx? := some next
+      break
+  let some startIdx := startIdx? | return false
+  let mut endIdx? : Option Nat := none
+  for rev in [:lines.size] do
+    let i := lines.size - 1 - rev
+    if lines[i]!.startsWith "#ifdef __cplusplus" then
+      endIdx? := some i
+      break
+  let some endIdx := endIdx? | return false
+  if endIdx <= startIdx then return false
+
+  let headProlog := String.intercalate "\n" (lines.extract 0 startIdx).toList ++ "\n"
+  let tailEpilog := String.intercalate "\n" (lines.extract endIdx lines.size).toList ++ "\n"
+
+  let mut decls : Array String := #[]
+  let mut fns : Array (String × String) := #[] -- (fnName, body)
+  let mut i := startIdx
+  while i < endIdx do
+    let l := lines[i]!
+    let bs := l.toUTF8
+    if l.endsWith "{" && !hasByteBefore bs 61 bs.size then
+      let mut depth := countCBraces l
+      let mut j := i + 1
+      while j < endIdx && depth > 0 do
+        depth := depth + countCBraces lines[j]!
+        j := j + 1
+      if depth != 0 then return false
+      let some fnName := extractDeclIdent? l | return false
+      let body := String.intercalate "\n" (lines.extract i j).toList ++ "\n"
+      fns := fns.push (fnName, body)
+      i := j
+    else
+      if !l.isEmpty then
+        decls := decls.push l
+      i := i + 1
+
+  if fns.size < 16 then return false
+
+  let mut promotedSyms : Array String := #[]
+  let mut fnProtos : Array String := #[]
+  let mut varDefs : Array String := #[]
+  let mut extDecls : Array (Option String × String) := #[]
+
+  let mut fixedFns : Array (String × String) := Array.emptyWithCapacity fns.size
+  for (fnName, body) in fns do
+    if body.startsWith "static " then
+      let rest := (body.drop 7).toString
+      let nlPos := firstLineOf rest
+      let sigNoBrace := (nlPos.dropEnd 1).toString
+      let proto := "extern " ++ sigNoBrace ++ ";"
+      fnProtos := fnProtos.push proto
+      extDecls := extDecls.push (some fnName, proto)
+      promotedSyms := promotedSyms.push fnName
+      fixedFns := fixedFns.push (fnName, "__attribute__((visibility(\"hidden\"))) " ++ rest)
+    else if fnName == "main" then
+      let nlPos := firstLineOf body
+      let sigNoBrace := (nlPos.dropEnd 1).toString
+      let defBody := "__attribute__((visibility(\"default\"))) " ++ body
+      let proto := "__attribute__((visibility(\"default\"))) " ++ sigNoBrace ++ ";"
+      fnProtos := fnProtos.push proto
+      extDecls := extDecls.push (some fnName, proto)
+      fixedFns := fixedFns.push (fnName, defBody)
+    else if !body.startsWith "LEAN_EXPORT " then
+      let nlPos := firstLineOf body
+      let sigNoBrace := (nlPos.dropEnd 1).toString
+      let proto := "extern " ++ sigNoBrace ++ ";"
+      fnProtos := fnProtos.push proto
+      extDecls := extDecls.push (some fnName, proto)
+      promotedSyms := promotedSyms.push fnName
+      fixedFns := fixedFns.push (fnName, "__attribute__((visibility(\"hidden\"))) " ++ body)
+    else
+      let nlPos := firstLineOf body
+      let sigNoBrace := (nlPos.dropEnd 1).toString
+      let proto := sigNoBrace ++ ";"
+      fnProtos := fnProtos.push proto
+      extDecls := extDecls.push (some fnName, proto)
+      fixedFns := fixedFns.push (fnName, body)
+
+  for d in decls do
+    if d.startsWith "#" then
+      fnProtos := fnProtos.push d
+      extDecls := extDecls.push (none, d)
+      continue
+    let id? := extractDeclIdent? d
+    if d.startsWith "static " then
+      let rest := (d.drop 7).toString
+      let rbs := rest.toUTF8
+      let isProto := match findByte rbs 41 with -- ')'
+        | some rp => rp + 1 < rbs.size && rbs[rp + 1]! == 59 && !hasByteBefore rbs 61 rp
+        | none => false
+      if isProto then
+        let p := "extern " ++ rest
+        fnProtos := fnProtos.push p
+        extDecls := extDecls.push (id?, p)
+      else
+        varDefs := varDefs.push ("__attribute__((visibility(\"hidden\"))) " ++ rest)
+        if let some sym := id? then
+          promotedSyms := promotedSyms.push sym
+        let lhs := match findByte rbs 61 with
+          | some eqPos => (String.fromUTF8! (rbs.extract 0 eqPos)).trimAsciiEnd.toString
+          | none =>
+            let s := rest.trimAsciiEnd.toString
+            if s.endsWith ";" then (s.dropEnd 1).toString else s
+        extDecls := extDecls.push (id?, "extern " ++ lhs ++ ";")
+    else if d.startsWith "LEAN_EXPORT " then
+      let rest := (d.drop 12).toString
+      let rbs := rest.toUTF8
+      let isProto := match findByte rbs 41 with -- ')'
+        | some rp => rp + 1 < rbs.size && rbs[rp + 1]! == 59 && !hasByteBefore rbs 61 rp
+        | none => false
+      if isProto then
+        fnProtos := fnProtos.push d
+        extDecls := extDecls.push (id?, d)
+      else
+        varDefs := varDefs.push d
+        let lhs := match findByte rbs 61 with
+          | some eqPos => (String.fromUTF8! (rbs.extract 0 eqPos)).trimAsciiEnd.toString
+          | none =>
+            let s := rest.trimAsciiEnd.toString
+            if s.endsWith ";" then (s.dropEnd 1).toString else s
+        extDecls := extDecls.push (id?, "extern " ++ lhs ++ ";")
+    else
+      fnProtos := fnProtos.push d
+      extDecls := extDecls.push (id?, d)
+
+  let numShards : Nat := if md.byteSize >= 3000000 then 8 else 4
+  let mut buckets : Array (Array String) := Array.replicate numShards #[]
+  for (fnName, body) in fixedFns do
+    let b := (hash fnName).toNat % numShards
+    buckets := buckets.modify b (·.push body)
+
+  let mut shardSrcs : Array String := Array.emptyWithCapacity (numShards + 1)
+  -- Shard 0: data definitions + forward prototypes (compiles in ~0.15s)
+  let dataSrc := headProlog ++
+    String.intercalate "\n" fnProtos.toList ++ "\n" ++
+    String.intercalate "\n" varDefs.toList ++ "\n" ++
+    tailEpilog
+  shardSrcs := shardSrcs.push dataSrc
+
+  for b in [:numShards] do
+    let bfns := buckets[b]!
+    if bfns.isEmpty then continue
+    let usedIds := collectCIdents bfns
+    let mut filteredDecls : Array String := #[]
+    for (id?, dl) in extDecls do
+      match id? with
+      | none => filteredDecls := filteredDecls.push dl
+      | some id => if usedIds.contains id then filteredDecls := filteredDecls.push dl
+    let src := headProlog ++
+      String.intercalate "\n" filteredDecls.toList ++ "\n" ++
+      String.intercalate "" bfns.toList ++
+      tailEpilog
+    shardSrcs := shardSrcs.push src
+
+  let cacheDir := (oFile.parent.getD ".") / ".cshards"
+  IO.FS.createDirAll cacheDir
+  let mut flagsHash := Hash.ofString compiler.toString
+  for a in args do
+    flagsHash := flagsHash.mix (Hash.ofString a)
+
+  let mut shardObjs : Array FilePath := Array.emptyWithCapacity shardSrcs.size
+  let mut tasks : Array (Task (Except IO.Error Bool)) := #[]
+  for src in shardSrcs do
+    let h := (Hash.ofString src).mix flagsHash
+    let cachedO := cacheDir / s!"{h}.o"
+    shardObjs := shardObjs.push cachedO
+    unless ← cachedO.pathExists do
+      let t ← IO.asTask do
+        let nonce ← IO.monoNanosNow
+        let tmpC := cacheDir / s!"{h}.{nonce}.c"
+        let tmpO := cacheDir / s!"{h}.{nonce}.o"
+        IO.FS.writeFile tmpC src
+        let out ← IO.Process.output {
+          cmd := compiler.toString
+          args := #["-c", "-o", tmpO.toString, tmpC.toString] ++ args
+        }
+        try IO.FS.removeFile tmpC catch _ => pure ()
+        if out.exitCode != 0 then
+          if (← IO.getEnv "LAKE_SHARD_DEBUG") == some "1" then
+            IO.eprintln s!"[shard-err {srcFile}] {out.stderr.take 400}"
+          try IO.FS.removeFile tmpO catch _ => pure ()
+          return false
+        try
+          IO.FS.rename tmpO cachedO
+        catch _ =>
+          try IO.FS.removeFile tmpO catch _ => pure ()
+        return ← cachedO.pathExists
+      tasks := tasks.push t
+
+  for t in tasks do
+    match ← IO.wait t with
+    | .ok true => pure ()
+    | _ => return false
+
+  createParentDirs oFile
+  let nonce ← IO.monoNanosNow
+  let tmpMerged := FilePath.mk s!"{oFile}.{nonce}.tmp.o"
+  if Platform.isOSX then
+    let unexpFile := cacheDir / s!"unexp.{nonce}.txt"
+    let unexpTxt := String.intercalate "\n" (promotedSyms.map ("_" ++ ·)).toList ++ "\n"
+    IO.FS.writeFile unexpFile unexpTxt
+    let ldArgs :=
+      if promotedSyms.isEmpty then
+        #["-r", "-o", tmpMerged.toString] ++ shardObjs.map (·.toString)
+      else
+        #["-r", "-unexported_symbols_list", unexpFile.toString, "-o", tmpMerged.toString] ++
+          shardObjs.map (·.toString)
+    let out ← IO.Process.output { cmd := "ld", args := ldArgs }
+    try IO.FS.removeFile unexpFile catch _ => pure ()
+    if out.exitCode != 0 then
+      try IO.FS.removeFile tmpMerged catch _ => pure ()
+      return false
+    IO.FS.rename tmpMerged oFile
+    return true
+  else
+    let tmpPre := FilePath.mk s!"{oFile}.{nonce}.pre.o"
+    let out ← IO.Process.output {
+      cmd := "ld"
+      args := #["-r", "-o", tmpPre.toString] ++ shardObjs.map (·.toString)
+    }
+    if out.exitCode != 0 then
+      try IO.FS.removeFile tmpPre catch _ => pure ()
+      return false
+    if promotedSyms.isEmpty then
+      IO.FS.rename tmpPre oFile
+      return true
+    let locFile := cacheDir / s!"loc.{nonce}.txt"
+    let locTxt := String.intercalate "\n" promotedSyms.toList ++ "\n"
+    IO.FS.writeFile locFile locTxt
+    let out2 ← IO.Process.output {
+      cmd := "objcopy"
+      args := #[s!"--localize-symbols={locFile}", tmpPre.toString, tmpMerged.toString]
+    }
+    try IO.FS.removeFile locFile catch _ => pure ()
+    try IO.FS.removeFile tmpPre catch _ => pure ()
+    if out2.exitCode != 0 then
+      try IO.FS.removeFile tmpMerged catch _ => pure ()
+      return false
+    IO.FS.rename tmpMerged oFile
+    return true
+
 /--
 **For internal use only.**
 Build an object file from a source fie job (i.e, a `lean -c` output)
@@ -887,6 +1261,11 @@ public def Internal.buildLeanO
       let lean ← getLeanInstall
       let includeDir := leanIncludeDir?.elim lean.includeDir (·.1)
       let args := #["-I", includeDir.toString] ++ lean.ccFlags ++ weakArgs ++ traceArgs
+      let useShard := (← IO.getEnv "LAKE_READ_CUTOFF") == some "1" &&
+        (← IO.getEnv "LAKE_SHARD_C") != some "0"
+      if useShard then
+        if ← (tryCompileShardedO oFile srcFile args lean.cc |>.catchExceptions fun _ => pure false) then
+          return
       compileO oFile srcFile args lean.cc
     return art.path
 
