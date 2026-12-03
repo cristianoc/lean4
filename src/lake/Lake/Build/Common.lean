@@ -988,6 +988,7 @@ def tryCompileShardedO (oFile srcFile : FilePath) (args : Array String)
     (compiler : FilePath) : IO Bool := do
   unless Platform.isOSX || Platform.isLinux do return false
   unless srcFile.extension == some "c" do return false
+  unless args.contains "-DLEAN_EXPORTING" do return false
   let md ← srcFile.metadata
   if md.byteSize < 1000000 then return false
   let text ← IO.FS.readFile srcFile
@@ -1051,6 +1052,22 @@ def tryCompileShardedO (oFile srcFile : FilePath) (args : Array String)
       extDecls := extDecls.push (some fnName, proto)
       promotedSyms := promotedSyms.push fnName
       fixedFns := fixedFns.push (fnName, "__attribute__((visibility(\"hidden\"))) " ++ rest)
+    else if fnName == "main" then
+      let nlPos := firstLineOf body
+      let sigNoBrace := (nlPos.dropEnd 1).toString
+      let defBody := "__attribute__((visibility(\"default\"))) " ++ body
+      let proto := "__attribute__((visibility(\"default\"))) " ++ sigNoBrace ++ ";"
+      fnProtos := fnProtos.push proto
+      extDecls := extDecls.push (some fnName, proto)
+      fixedFns := fixedFns.push (fnName, defBody)
+    else if !body.startsWith "LEAN_EXPORT " then
+      let nlPos := firstLineOf body
+      let sigNoBrace := (nlPos.dropEnd 1).toString
+      let proto := "extern " ++ sigNoBrace ++ ";"
+      fnProtos := fnProtos.push proto
+      extDecls := extDecls.push (some fnName, proto)
+      promotedSyms := promotedSyms.push fnName
+      fixedFns := fixedFns.push (fnName, "__attribute__((visibility(\"hidden\"))) " ++ body)
     else
       let nlPos := firstLineOf body
       let sigNoBrace := (nlPos.dropEnd 1).toString
@@ -1060,6 +1077,10 @@ def tryCompileShardedO (oFile srcFile : FilePath) (args : Array String)
       fixedFns := fixedFns.push (fnName, body)
 
   for d in decls do
+    if d.startsWith "#" then
+      fnProtos := fnProtos.push d
+      extDecls := extDecls.push (none, d)
+      continue
     let id? := extractDeclIdent? d
     if d.startsWith "static " then
       let rest := (d.drop 7).toString
@@ -1200,10 +1221,17 @@ def tryCompileShardedO (oFile srcFile : FilePath) (args : Array String)
     if out.exitCode != 0 then
       try IO.FS.removeFile tmpPre catch _ => pure ()
       return false
+    if promotedSyms.isEmpty then
+      IO.FS.rename tmpPre oFile
+      return true
+    let locFile := cacheDir / s!"loc.{nonce}.txt"
+    let locTxt := String.intercalate "\n" promotedSyms.toList ++ "\n"
+    IO.FS.writeFile locFile locTxt
     let out2 ← IO.Process.output {
       cmd := "objcopy"
-      args := #["--localize-hidden", tmpPre.toString, tmpMerged.toString]
+      args := #[s!"--localize-symbols={locFile}", tmpPre.toString, tmpMerged.toString]
     }
+    try IO.FS.removeFile locFile catch _ => pure ()
     try IO.FS.removeFile tmpPre catch _ => pure ()
     if out2.exitCode != 0 then
       try IO.FS.removeFile tmpMerged catch _ => pure ()
