@@ -432,6 +432,7 @@ builtin_initialize
       let prio ← getAttrParamOptPrio stx[1]
       discard <| addInstance declName attrKind prio |>.run {} {}
     erase := fun declName => do
+      let declName := observedMapEntry `Lean.Meta.instanceExtension declName declName
       let s := instanceExtension.getState (← getEnv)
       let s ← s.erase declName
       modifyEnv fun env => instanceExtension.modifyState env fun _ => s
@@ -454,16 +455,19 @@ def getErasedInstances : CoreM (PHashSet Name) :=
   return Meta.instanceExtension.getState (genRecorded := true) (← getEnv) |>.erased
 
 def isInstanceCore (env : Environment) (declName : Name) : Bool :=
+  let declName := observedMapEntry `Lean.Meta.instanceExtension declName declName
   Meta.instanceExtension.getState (genRecorded := true) env |>.instanceNames.contains declName
 
 def isInstance (declName : Name) : CoreM Bool :=
   return isInstanceCore (← getEnv) declName
 
 def getInstancePriority? (declName : Name) : CoreM (Option Nat) := do
+  let declName := observedMapEntry `Lean.Meta.instanceExtension declName declName
   let some entry := Meta.instanceExtension.getState (genRecorded := true) (← getEnv) |>.instanceNames.find? declName | return none
   return entry.priority
 
 def getInstanceAttrKind? (declName : Name) : CoreM (Option AttributeKind) := do
+  let declName := observedMapEntry `Lean.Meta.instanceExtension declName declName
   let some entry := Meta.instanceExtension.getState (genRecorded := true) (← getEnv) |>.instanceNames.find? declName | return none
   return entry.attrKind
 

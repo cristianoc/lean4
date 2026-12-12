@@ -1508,11 +1508,7 @@ where
 For a fieldname `fieldName`, locate all the environment constants with that name
 -/
 private def reverseFieldLookup (env : Environment) (fieldName : String) :=
-  env.constants.fold (init := #[]) (fun accum name _ =>
-      match name with
-      | .str _ s => if s = fieldName && !name.isInternal then accum.push name else accum
-      | _ => accum)
-    |>.qsort (lt := Name.lt)
+  (env.namesEndingWith (.str .anonymous fieldName)).filter (!·.isInternal)
 
 private def resolveLValAux (e : Expr) (eType : Expr) (lval : LVal) : TermElabM LValResolution := do
   match eType.getAppFn, lval with

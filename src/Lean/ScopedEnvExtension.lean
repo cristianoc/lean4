@@ -224,9 +224,14 @@ private def ScopedEnvExtension.modifyScopes (ext : ScopedEnvExtension α β σ) 
   -- unlogged: logged above if the state in effect changes
   ext.ext.modifyState (asyncMode := .local) (bumpGen := record) (log := .unlogged) env f
 
+/-- Scope bookkeeping copies the payload. Activation additionally probes the namespace's scoped entries. -/
+private def ScopedEnvExtension.forScope (ext : ScopedEnvExtension α β σ) (ns : Name) :
+    ScopedEnvExtension α β σ :=
+  if recordReadsEnabled then { ext with ext := ext.ext.forEntryKey ns } else ext
+
 def ScopedEnvExtension.pushScope (ext : ScopedEnvExtension α β σ) (env : Environment) : Environment :=
   -- the new scope starts as a copy of the current state
-  ext.modifyScopes env (changed := false) fun s =>
+  (ext.forScope .anonymous).modifyScopes env (changed := false) fun s =>
     match s.stateStack with
     | [] => s
     | state :: stack => { s with stateStack :=
@@ -235,6 +240,7 @@ def ScopedEnvExtension.pushScope (ext : ScopedEnvExtension α β σ) (env : Envi
 
 def ScopedEnvExtension.popScope (ext : ScopedEnvExtension α β σ) (env : Environment) :
     Environment := Id.run do
+  let ext := ext.forScope .anonymous
   let top :: state₂ :: stack := (ext.ext.getState (asyncMode := .local) env).stateStack | return env
   ext.modifyScopes env (changed := top.scopeChanged) (changedDecls := top.scopeChangedDecls)
     fun s => { s with stateStack := state₂ :: stack }
@@ -245,7 +251,7 @@ to turn off delimiting of local entries across multiple implicit scope levels
 -/
 def ScopedEnvExtension.setDelimitsLocal (ext : ScopedEnvExtension α β σ) (env : Environment) (depth : Nat) : Environment :=
   -- only affects where later local entries go
-  ext.modifyScopes env (changed := false) fun s =>
+  (ext.forScope .anonymous).modifyScopes env (changed := false) fun s =>
     {s with stateStack := go depth s.stateStack}
 where
   go : Nat → List (State σ) → List (State σ)
@@ -261,10 +267,16 @@ where
   .decl (if let some decl := ext.descr.entryDecl? then decl b else .anonymous)
 
 def ScopedEnvExtension.addEntry (ext : ScopedEnvExtension α β σ) (env : Environment) (b : β) : Environment :=
-  ext.ext.addEntry (log := ext.writeLog b) env (Entry.global b)
+  if recordReadsEnabled && ext.ext.name == `Lean.Meta.Grind.grindExt then
+    ext.ext.addEntryForKey .anonymous (log := ext.writeLog b) env (Entry.global b)
+  else
+    ext.ext.addEntry (log := ext.writeLog b) env (Entry.global b)
 
 def ScopedEnvExtension.addScopedEntry (ext : ScopedEnvExtension α β σ) (env : Environment) (namespaceName : Name) (b : β) : Environment :=
-  ext.ext.addEntry (log := ext.writeLog b) env (Entry.«scoped» namespaceName b)
+  if recordReadsEnabled && ext.ext.name == `Lean.Meta.Grind.grindExt then
+    ext.ext.addEntryForKey .anonymous (log := ext.writeLog b) env (Entry.«scoped» namespaceName b)
+  else
+    ext.ext.addEntry (log := ext.writeLog b) env (Entry.«scoped» namespaceName b)
 
 /-- The following function is used to implement `end_local_scope` command.
 
@@ -304,7 +316,8 @@ def ScopedEnvExtension.getState [Inhabited σ] (ext : ScopedEnvExtension α β �
 
 def ScopedEnvExtension.activateScoped (ext : ScopedEnvExtension α β σ) (env : Environment)
     (namespaceName : Name) : Environment := Id.run do
-  let s := ext.ext.getState (asyncMode := .local) env
+  let scopedExt := ext.forScope namespaceName
+  let s := scopedExt.ext.getState (asyncMode := .local) env
   let top :: stack := s.stateStack | return env
   if top.activeScopes.contains namespaceName then
     return env
@@ -318,6 +331,8 @@ def ScopedEnvExtension.activateScoped (ext : ScopedEnvExtension α β σ) (env :
   let decls := match bs?, ext.descr.entryDecl? with
     | some bs, some decl => bs.foldl (init := #[]) fun ds b => ds.push (decl b)
     | _, _ => #[]
+  -- A registered callback can inspect the previous payload when entries are activated.
+  let ext := if bs?.isSome then ext else scopedExt
   ext.modifyScopes env (changed := bs?.isSome) (changedDecls := decls) fun s =>
     { s with stateStack := top :: stack }
 
@@ -416,7 +431,7 @@ def registerSimpleScopedEnvExtensionWithSummaries {ι : Type}
     addImportedFn := fun _ => pure ()
     addEntryFn := fun s _ => s
     exportEntriesFnEx := fun env _ =>
-      let es := exportEntriesFn ext.descr env (ext.ext.getState env)
+      let es := exportEntriesFn ext.descr env (ext.ext.forExport.getState env)
       let summarize (es : Array (Entry α)) :=
         let globals := es.filterMap fun | .global e => some e | _ => none
         if globals.isEmpty then #[] else #[build env globals]

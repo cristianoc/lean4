@@ -454,6 +454,105 @@ private def getMatchCore (d : DiscrTree α) (e : Expr) : MetaM (Key × Array α)
 def getMatch (d : DiscrTree α) (e : Expr) : MetaM (Array α) :=
   return (← getMatchCore d e).2
 
+private def keyHeadName : Key → Name
+  | .const n _  => n
+  | .fvar ..    => `_discr_fvar
+  | .lit ..     => `_discr_lit
+  | .star       => `_discr_star
+  | .other      => `_discr_other
+  | .arrow      => `_discr_arrow
+  | .proj s _ _ => s
+
+private def simpWrapperInfo? : Key → Option (Nat × Name)
+  | .const `Eq 3            => some (1, `Lean.Meta.simpExtension.Eq)
+  | .const `HEq 4           => some (1, `Lean.Meta.simpExtension.HEq)
+  | .const `SizeOf.sizeOf 3 => some (0, `Lean.Meta.simpExtension.SizeOf)
+  | .const `BEq.beq 4       => some (0, `Lean.Meta.simpExtension.BEq)
+  | .const `Iff 2           => some (0, `Lean.Meta.simpExtension.Iff)
+  | .const `Not 1           => some (0, `Lean.Meta.simpExtension.Not)
+  | _                       => none
+
+private def suffixStarsBeforeNonStar (ks : Array Key) (i : Nat) : Nat → Bool
+  | 0 => if h : i < ks.size then ks[i] != .star else false
+  | n + 1 => if h : i < ks.size then ks[i] == .star && suffixStarsBeforeNonStar ks (i + 1) n else false
+
+private def hasStarPathToKey : Trie α → Nat → Bool
+  | .suffix ks i _, n => suffixStarsBeforeNonStar ks i n
+  | t, 0 => t.hasChildren
+  | t, n + 1 =>
+    match t.starChild? with
+    | some c => hasStarPathToKey c n
+    | none   => false
+
+@[inline] private def recordDiscrQuery {β : Type} (extName : Name) (k : Key) (e : Expr) (x : β) : β :=
+  if recordReadsEnabled then
+    let x := observedMapEntry extName (keyHeadName k) x
+    let x := observedMapEntry extName `_discr_star x
+    match e.getAppFn with
+    | .const c _ => observedMapEntry extName c x
+    | _ => x
+  else x
+
+private def getMatchCoreRecorded (d : DiscrTree α) (e : Expr) (extName : Name)
+    (useWrapperSubExts : Bool := false) : MetaM (Key × Array α) :=
+  withReducible do
+    let result := getStarResult d
+    let (k, args) ← getMatchKeyArgs e (root := true)
+    match k with
+    | .star => return (k, recordDiscrQuery extName k e result)
+    | _ =>
+      if recordReadsEnabled && useWrapperSubExts && extName == `Lean.Meta.simpExtension then
+        if let some (pos, subExt) := simpWrapperInfo? k then
+          let result ← match d.root.find? k with
+            | none => pure (observedMapEntry subExt `_discr_any result)
+            | some c =>
+              if hasStarPathToKey c pos && pos < args.size then
+                let targetArg := args[args.size - 1 - pos]!
+                let keyFn (sub : Expr) : MetaM (Key × Array Expr) := do
+                  let (ki, ai) ← getMatchKeyArgs sub (root := false)
+                  let ki := if sub == targetArg then observedMapEntry subExt (keyHeadName ki) ki else ki
+                  return (ki, ai)
+                c.getMatchLoop keyFn (· ++ ·) args result
+              else
+                let result ← getMatchLoop args c result
+                pure (observedMapEntry subExt `_discr_any result)
+          return (k, recordDiscrQuery extName k e result)
+      let result ← getMatchRoot d k args result
+      return (k, recordDiscrQuery extName k e result)
+
+/--
+  Like `getMatchWithExtra`, recording the queried root (and wrapper inner) key under `extName`
+  without extra `MetaM` calls or allocations. -/
+partial def getMatchWithExtraRecorded (d : DiscrTree α) (e : Expr) (extName : Name)
+    (useWrapperSubExts : Bool := false) : MetaM (Array (α × Nat)) := do
+  let (k, result) ← getMatchCoreRecorded d e extName useWrapperSubExts
+  let result := result.map (·, 0)
+  if !e.isApp then
+    return result
+  else if !(← mayMatchPrefix k) then
+    return result
+  else
+    go e.appFn! 1 result
+where
+  mayMatchPrefix (k : Key) : MetaM Bool :=
+    let cont (k : Key) : MetaM Bool :=
+      if d.root.find? k |>.isSome then
+        return true
+      else
+        mayMatchPrefix k
+    match k with
+    | .const f (n+1)  => cont (.const f n)
+    | .fvar f (n+1)   => cont (.fvar f n)
+    | .proj s i (n+1) => cont (.proj s i n)
+    | _               => return false
+
+  go (e : Expr) (numExtra : Nat) (result : Array (α × Nat)) : MetaM (Array (α × Nat)) := do
+    let result := result ++ (← getMatchCoreRecorded d e extName useWrapperSubExts).2.map (., numExtra)
+    if e.isApp then
+      go e.appFn! (numExtra + 1) result
+    else
+      return result
+
 /--
   Similar to `getMatch`, but returns solutions that are prefixes of `e`.
   We store the number of ignored arguments in the result.-/
@@ -518,6 +617,25 @@ where
       result.push v
     else
       Id.run <| trie.foldChildrenM (init := result ++ trie.nodeValues) fun result _ c => go c result
+
+/--
+Like `getMatchLiberal`, recording the queried root key under `extName` without extra allocations.
+-/
+def getMatchLiberalRecorded (d : DiscrTree α) (e : Expr) (extName : Name)
+    (useWrapperSubExts : Bool := false) : MetaM (Array α × Nat) := do
+  withReducible do
+    let result := getStarResult d
+    let (k, numArgs) ← getMatchKeyRootFor e
+    let result := match k with
+      | .star => result
+      | _     => getAllValuesForKey d k result
+    let result := recordDiscrQuery extName k e result
+    let result := if recordReadsEnabled && useWrapperSubExts && extName == `Lean.Meta.simpExtension then
+      match simpWrapperInfo? k with
+      | some (_, subExt) => observedMapEntry subExt `_discr_any result
+      | none => result
+    else result
+    return (result, numArgs)
 
 /--
 A liberal version of `getMatch` which only takes the root symbol of `e` into account.

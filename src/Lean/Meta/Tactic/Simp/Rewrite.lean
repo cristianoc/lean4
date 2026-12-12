@@ -205,7 +205,8 @@ def tryTheorem? (e : Expr) (thm : SimpTheorem) : SimpM (Option Result) := do
 /--
 Remark: the parameter tag is used for creating trace messages. It is irrelevant otherwise.
 -/
-def rewrite? (e : Expr) (s : SimpTheoremTree) (erased : PHashSet Origin) (tag : String) (rflOnly : Bool) : SimpM (Option Result) := do
+def rewrite? (e : Expr) (s : SimpTheoremTree) (erased : PHashSet Origin) (tag : String) (rflOnly : Bool)
+    (isDefaultSimp : Bool := true) : SimpM (Option Result) := do
   if (← getConfig).index then
     rewriteUsingIndex?
   else
@@ -213,7 +214,11 @@ def rewrite? (e : Expr) (s : SimpTheoremTree) (erased : PHashSet Origin) (tag : 
 where
   /-- For `(← getConfig).index := true`, use discrimination tree structure when collecting `simp` theorem candidates. -/
   rewriteUsingIndex? : SimpM (Option Result) := do
-    let candidates ← withSimpIndexConfig <| s.getMatchWithExtra e
+    let candidates ← withSimpIndexConfig <|
+      if isDefaultSimp then
+        s.getMatchWithExtraRecorded e `Lean.Meta.simpExtension (useWrapperSubExts := tag == "post" || tag == "dpost")
+      else
+        s.getMatchWithExtra e
     if candidates.isEmpty then
       trace[Debug.Meta.Tactic.simp] "no theorems found for {tag}-rewriting {e}"
       return none
@@ -245,7 +250,11 @@ where
   Only the root symbol is taken into account. Most of the structure of the discrimination tree is ignored.
   -/
   rewriteNoIndex? : SimpM (Option Result) := do
-    let (candidates, numArgs) ← withSimpIndexConfig <| s.getMatchLiberal e
+    let (candidates, numArgs) ← withSimpIndexConfig <|
+      if isDefaultSimp then
+        s.getMatchLiberalRecorded e `Lean.Meta.simpExtension (useWrapperSubExts := tag == "post" || tag == "dpost")
+      else
+        s.getMatchLiberal e
     if candidates.isEmpty then
       trace[Debug.Meta.Tactic.simp] "no theorems found for {tag}-rewriting {e}"
       return none
@@ -437,25 +446,25 @@ def simpMatch : Simproc := fun e => do
 
 def rewritePre (rflOnly := false) : Simproc := fun e => do
   for thms in (← getContext).simpTheorems do
-    if let some r ← rewrite? e thms.pre thms.erased (tag := "pre") (rflOnly := rflOnly) then
+    if let some r ← rewrite? e thms.pre thms.erased (tag := "pre") (rflOnly := rflOnly) (isDefaultSimp := thms.isDefaultSimp) then
       return .visit r
   return .continue
 
 def rewritePost (rflOnly := false) : Simproc := fun e => do
   for thms in (← getContext).simpTheorems do
-    if let some r ← rewrite? e thms.post thms.erased (tag := "post") (rflOnly := rflOnly) then
+    if let some r ← rewrite? e thms.post thms.erased (tag := "post") (rflOnly := rflOnly) (isDefaultSimp := thms.isDefaultSimp) then
       return .visit r
   return .continue
 
 def drewritePre : DSimproc := fun e => do
   for thms in (← getContext).simpTheorems do
-    if let some r ← rewrite? e thms.pre thms.erased (tag := "dpre") (rflOnly := true) then
+    if let some r ← rewrite? e thms.pre thms.erased (tag := "dpre") (rflOnly := true) (isDefaultSimp := thms.isDefaultSimp) then
       return .visit r.expr
   return .continue
 
 def drewritePost : DSimproc := fun e => do
   for thms in (← getContext).simpTheorems do
-    if let some r ← rewrite? e thms.post thms.erased (tag := "dpost") (rflOnly := true) then
+    if let some r ← rewrite? e thms.post thms.erased (tag := "dpost") (rflOnly := true) (isDefaultSimp := thms.isDefaultSimp) then
       return .visit r.expr
   return .continue
 

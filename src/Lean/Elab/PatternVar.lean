@@ -66,16 +66,13 @@ private def throwCtorExpected {α} (ident : Option Syntax) : M α := do
   if let .anonymous := name then throwError message
   let env ← getEnv
   let mut candidates : Array Name := #[]
-  for (c, _) in env.constants do
+  for c in env.namesEndingWith name do
     if isPrivateName c then continue
-    if !(name.isSuffixOf c) then continue
     if env.isConstructor c || hasMatchPatternAttribute env c then
       candidates := candidates.push c
 
   if candidates.size = 0 then
     throwError message
-  -- Sort for deterministic output (iteration order of `env.constants` is not stable)
-  candidates := candidates.qsort Name.lt
   let oneOfThese := if h : candidates.size = 1 then m!"`{candidates[0]}`" else m!"one of these"
   let hint ← m!"Using {oneOfThese} would be valid:".hint (ref? := idStx) (candidates.map fun candidate => {
     suggestion := mkIdent candidate

@@ -58,15 +58,15 @@ def isDeclMeta (env : Environment) (declName : Name) : Bool :=
     -- Check both imported entries and local state (same pattern as `LCNF.findExtEntry?`):
     -- `setDeclMeta` adds to local state, which must be visible even for imported decls (in `leanir`).
     (env.getModuleIdxFor? declName |>.bind fun idx =>
-      guard <| declMetaExt.getModuleEntries env idx |>.binSearchContains inferFor Name.quickLt).isSome ||
-    (declMetaExt.getState env).contains inferFor
+      guard <| declMetaExt.getModuleEntriesForKey inferFor env idx |>.binSearchContains inferFor Name.quickLt).isSome ||
+    (PersistentEnvExtension.getStateForKey declMetaExt inferFor env).2.contains inferFor
 
 /-- Marks a declaration to be exported for interpretation. -/
 def setDeclMeta (env : Environment) (declName : Name) : Environment :=
   if isDeclMeta env declName then
     env
   else
-    declMetaExt.addEntry env declName
+    declMetaExt.addEntryForKey declName env declName
 
 /--
 Returns the IR phases of the given declaration that should be considered accessible. Does not take

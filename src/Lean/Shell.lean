@@ -548,6 +548,8 @@ def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
     (incrHeaderSaveFileName? := opts.incrHeaderSaveFileName?)
   if let some env := env? then
     if opts.run then
+      if recordReadsEnabled then
+        if let some path := opts.oleanFileName? then Elab.writeReads path env
       return ← runMain env opts.leanOpts args
     if let some c := opts.cFileName? then
       writeFileAtomically c fun out => do
@@ -559,6 +561,8 @@ def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
       initLLVM
       profileitIO "LLVM code generation" opts.leanOpts do
         emitLLVM env mainModuleName bc
+    if recordReadsEnabled then
+      if let some path := opts.oleanFileName? then Elab.writeReads path env
   displayCumulativeProfilingTimes
   if Internal.hasAddressSanitizer () then
     return if env?.isSome then 0 else 1

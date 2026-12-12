@@ -46,6 +46,7 @@ public def compileLeanModule
   (leanArgs : Array String := #[])
   (leanPath : SearchPath := [])
   (lean : FilePath := "lean")
+  (extraEnv : Array (String × Option String) := #[])
 : LogIO Unit := do
   let mut args := leanArgs.push leanFile.toString
   if let some oleanFile := arts.olean? then
@@ -72,8 +73,8 @@ public def compileLeanModule
     args
     cmd := lean.toString
     env := #[
-      ("LEAN_PATH", leanPath.toString)
-    ]
+      ("LEAN_PATH", some leanPath.toString)
+    ] ++ extraEnv
   }
   let outLogPos ← getLogPos
   unless out.stdout.isEmpty do

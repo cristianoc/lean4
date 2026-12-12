@@ -228,6 +228,7 @@ def getInstancesLazy (type : Expr) : MetaM (Array Instance) := do
     match className? with
     | none   => throwError "type class instance expected{indentExpr type}"
     | some className =>
+      let className := observedRead .instanceClass className className
       recordLocalInstClass className
       recordInstClassChanges className (getInstanceClassChanges (← getEnv) className)
       let globalInstances ← getGlobalInstancesIndex

@@ -33,9 +33,10 @@ def addDeclarationRanges [Monad m] [MonadEnv m] (declName : Name) (declRanges : 
   -- `opaque`), and a failed declaration must not replace those of an existing one of the same name.
   -- A failed declaration can still leave ranges behind for a name that does not exist.
   -- only the state visible on this branch, as in `MapDeclarationExtension.insert`
-  if declRangeExt.contains (asyncMode := .local) (← getEnv) declName then
+  let ext := declRangeExt.forEntryKey declName
+  if ext.contains (asyncMode := .local) (← getEnv) declName then
     return
-  modifyEnv fun env => declRangeExt.insert env declName declRanges
+  modifyEnv fun env => ext.insert env declName declRanges
 
 def findDeclarationRangesCore? [Monad m] [MonadEnv m] (declName : Name) : m (Option DeclarationRanges) :=
   -- In the case of private definitions imported via `import all`, looking in `.olean.server` is not

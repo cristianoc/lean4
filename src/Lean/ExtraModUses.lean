@@ -79,18 +79,18 @@ public def getExtraModUses (env : Environment) (modIdx : ModuleIdx) : Array Extr
 /-- Copies additional recorded import dependencies from one environment to another. -/
 public def copyExtraModUses (src dest : Environment) : Environment := Id.run do
   let mut env := dest
-  for entry in extraModUses.getEntries (asyncMode := .local) src do
-    if !(extraModUses.getState (asyncMode := .local) env).contains entry then
-      env := extraModUses.addEntry env entry
+  for entry in (PersistentEnvExtension.getStateForKey extraModUses .anonymous (asyncMode := .local) src).1 do
+    if !(PersistentEnvExtension.getStateForKey extraModUses .anonymous (asyncMode := .local) env).2.contains entry then
+      env := extraModUses.addEntryForKey .anonymous env entry
   env
 
 def recordExtraModUseCore (mod : Name) (isMeta : Bool) (hint : Name := .anonymous) : m Unit := do
   let entry := { module := mod, isExported := (← getEnv).isExporting, isMeta }
-  if !(extraModUses.getState (asyncMode := .local) (← getEnv)).contains entry then
+  if !(PersistentEnvExtension.getStateForKey extraModUses .anonymous (asyncMode := .local) (← getEnv)).2.contains entry then
     trace[extraModUses] "recording {if entry.isExported then "public" else "private"} \
       {if isMeta then "meta" else "regular"} extra mod use {mod}\
       {if hint.isAnonymous then m!"" else m!" of {hint}"}"
-    modifyEnv (extraModUses.addEntry · entry)
+    modifyEnv (extraModUses.addEntryForKey .anonymous · entry)
 
 /--
 Records an additional import dependency for the current module, using `Environment.isExporting` as

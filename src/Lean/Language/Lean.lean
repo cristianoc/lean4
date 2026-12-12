@@ -247,6 +247,9 @@ abbrev LeanProcessingT m := ReaderT LeanProcessingContext m
 /-- Monad holding all relevant data for Lean processing. -/
 abbrev LeanProcessingM := LeanProcessingT BaseIO
 
+@[extern "lean_record_command_pos"]
+private opaque setReadCommand (pos : USize) : BaseIO Unit
+
 instance : MonadLift LeanProcessingM (LeanProcessingT IO) where
   monadLift := fun act ctx => act ctx
 
@@ -591,6 +594,7 @@ where
             return (← unchanged old old.parserState)
 
     let beginPos := parserState.pos
+    if recordReadsEnabled then setReadCommand beginPos.byteIdx.toUSize
     let scope := cmdState.scopes.head!
     let pmctx := {
       env := cmdState.env, options := scope.opts, currNamespace := scope.currNamespace

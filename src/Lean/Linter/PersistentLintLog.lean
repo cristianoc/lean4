@@ -79,7 +79,7 @@ def recordLints (fileMap : FileMap) (env : Environment)
       let kind := m.data.kind
       if kind.isAnonymous then
         return env
-      let sm ← m.serialize
+      let sm ← (observedRead .serializedLint kind m).serialize
       return lintLogExt.addEntry env { linter := kind, message := sm, position?, file := m.fileName }
 
 /--

@@ -82,6 +82,7 @@ builtin_facet imports : Module => Array Module
 
 /-- Dynamic information computed about a module before building. -/
 public structure ModulePreSetup where
+  readOwnInputs? : Option Hash := none
   trace : BuildTrace
   irSigTrace : BuildTrace
   srcMTime : MTime

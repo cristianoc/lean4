@@ -278,11 +278,11 @@ unsafe def mkParserOfConstantUnsafe (env : Environment) (opts : Options) (constN
       let p ← env.evalConst Parser opts constName
       pure ⟨true, p⟩
     | Expr.const `Lean.ParserDescr _ =>
-      let d ← env.evalConst ParserDescr opts constName
+      let d ← env.evalParserDescr ParserDescr opts constName
       let p ← compileParserDescr d
       pure ⟨true, p⟩
     | Expr.const `Lean.TrailingParserDescr _ =>
-      let d ← env.evalConst TrailingParserDescr opts constName
+      let d ← env.evalParserDescr TrailingParserDescr opts constName
       let p ← compileParserDescr d
       pure ⟨false, p⟩
     | _ => throw s!"unexpected parser type at `{constName}` (`ParserDescr`, `TrailingParserDescr`, `Parser` or `TrailingParser` expected)"

@@ -54,12 +54,12 @@ namespace Environment
 /-- Register a new namespace in the environment. -/
 public def registerNamespace (env : Environment) (n : Name) : Environment :=
   -- Can only skip registering imported namespaces for public imports
-  if namespacesExt.getState env |>.find? n |>.any (· == .public) then env else
-    namespacesExt.addEntry env n
+  if namespacesExt.getStateForKey n env |>.find? n |>.any (· == .public) then env else
+    namespacesExt.addEntryForKey n env n
 
 /-- Return `true` if `n` is the name of a namespace in `env`. -/
 public def isNamespace (env : Environment) (n : Name) : Bool :=
-  namespacesExt.getState env |>.contains n
+  namespacesExt.getStateForKey n env |>.contains n
 
 /-- Returns an iterator over all namespaces in `env`. -/
 public def getNamespaces (env : Environment) :=

@@ -85,10 +85,10 @@ def getReducibilityStatusCore (env : Environment) (declName : Name) : Reducibili
     status
   else match env.getModuleIdxFor? declName with
   | some modIdx =>
-    match findSortedByName? (reducibilityCoreExt.getModuleEntries env modIdx) declName with
+    match findSortedByName? (reducibilityCoreExt.getModuleEntriesForKey declName env modIdx) declName with
     | some (_, status) => status
     | none => .semireducible
-  | none => (reducibilityCoreExt.getState (asyncDecl := declName) env).find? declName |>.getD .semireducible
+  | none => (reducibilityCoreExt.getStateForKey declName (asyncDecl := declName) env).find? declName |>.getD .semireducible
 
 private def setReducibilityStatusCore (env : Environment) (declName : Name) (status : ReducibilityStatus) (attrKind : AttributeKind) (currNamespace : Name) : Environment :=
   if attrKind matches .global then

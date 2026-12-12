@@ -58,6 +58,7 @@ functions, which have a (relatively) homogeneous ABI that we can use without run
 #endif
 
 namespace lean {
+void record_command_read(uint8_t kind, name const & n);
 namespace ir {
 // C++ wrappers of Lean data types
 
@@ -1240,9 +1241,16 @@ public:
      *  * takes (owned) `object *`s instead of `arg`s.
      *  * supports under- and over-application.
      *  * supports "calling" (evaluating) nullary constants. */
-    object * call_boxed(name const & fn, unsigned n, object ** args) {
+    object * call_boxed(name const & fn, unsigned n, object ** args, bool record_parser_descr = false) {
         const symbol_cache_entry& e = lookup_symbol(fn);
         unsigned arity = decl_params(e.m_decl).size();
+        if (record_parser_descr) {
+            // Only a direct load of the native data symbol bypasses evaluation.
+            bool native_data = arity == 0 && e.m_native.m_addr &&
+                m_constant_cache.find(fn) == m_constant_cache.end() &&
+                g_init_globals->find(fn) == g_init_globals->end();
+            record_command_read(native_data ? 14 : 9, fn);
+        }
         object * r;
         if (arity == 0) {
             type t = decl_type(e.m_decl);
@@ -1332,12 +1340,17 @@ optional<name> get_sorry_dep(elab_environment const & env, name const & n) {
     return option_ref<name>(lean_decl_get_sorry_dep(env.to_obj_arg(), n.to_obj_arg())).get();
 }
 
-object * run_boxed(elab_environment const & env, options const & opts, name const & fn, unsigned n, object **args) {
+static object * run_boxed_core(elab_environment const & env, options const & opts, name const & fn,
+                               unsigned n, object **args, bool record_parser_descr) {
     if (optional<name> decl_with_sorry = get_sorry_dep(env, fn)) {
         throw exception(sstream() << "cannot evaluate code because '" << *decl_with_sorry
             << "' uses 'sorry' and/or contains errors");
     }
-    return interpreter::with_interpreter<object *>(env, opts, fn, [&](interpreter & interp) { return interp.call_boxed(fn, n, args); });
+    return interpreter::with_interpreter<object *>(env, opts, fn, [&](interpreter & interp) { return interp.call_boxed(fn, n, args, record_parser_descr); });
+}
+
+object * run_boxed(elab_environment const & env, options const & opts, name const & fn, unsigned n, object **args) {
+    return run_boxed_core(env, opts, fn, n, args, false);
 }
 
 uint32 run_main(elab_environment const & env, options const & opts, list_ref<string_ref> const & args) {
@@ -1350,12 +1363,23 @@ extern "C" LEAN_EXPORT uint32_t lean_eval_main(b_obj_arg env, b_obj_arg opts, b_
     return ret;
 }
 
-extern "C" LEAN_EXPORT object * lean_eval_const(object * env, object * opts, object * c) {
+static object * eval_const(object * env, object * opts, object * c, bool record_parser_descr) {
+    auto const & fn = TO_REF(name, c);
     try {
-        return mk_cnstr(1, run_boxed(TO_REF(elab_environment, env), TO_REF(options, opts), TO_REF(name, c), 0, 0)).steal();
+        return mk_cnstr(1, run_boxed_core(TO_REF(elab_environment, env), TO_REF(options, opts), fn,
+                                         0, nullptr, record_parser_descr)).steal();
     } catch (exception & ex) {
+        if (record_parser_descr) record_command_read(9, fn);
         return mk_cnstr(0, string_ref(ex.what())).steal();
     }
+}
+
+extern "C" LEAN_EXPORT object * lean_eval_const(object * env, object * opts, object * c) {
+    return eval_const(env, opts, c, false);
+}
+
+extern "C" LEAN_EXPORT object * lean_eval_parser_descr_recording(object * env, object * opts, object * c) {
+    return eval_const(env, opts, c, true);
 }
 
 /* runModInitCore (sym : @& String) : IO Bool */

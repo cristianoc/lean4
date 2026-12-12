@@ -266,6 +266,160 @@ static std::vector<std::pair<size_t, ptrdiff_t>> read_lib_table_from_buffer(char
     return relocs;
 }
 
+namespace {
+static inline uint64 mix_u64(uint64 a, uint64 b) {
+    return lean_uint64_mix_hash(a, b);
+}
+
+struct structural_hasher {
+    std::unordered_map<object *, uint64> memo;
+
+    uint64 hash_obj(object * root) {
+        if (lean_is_scalar(root)) {
+            return mix_u64(0x9e3779b97f4a7c15ULL, lean_unbox(root));
+        }
+        auto it = memo.find(root);
+        if (it != memo.end()) return it->second;
+
+        struct frame {
+            object * obj;
+            size_t idx;
+            size_t count;
+            uint64 acc;
+            bool is_array;
+        };
+        std::vector<frame> stack;
+        auto push_or_leaf = [&](object * o, uint64 & out) -> bool {
+            if (lean_is_scalar(o)) {
+                out = mix_u64(0x9e3779b97f4a7c15ULL, lean_unbox(o));
+                return true;
+            }
+            auto mit = memo.find(o);
+            if (mit != memo.end()) {
+                out = mit->second;
+                return true;
+            }
+            unsigned tag = lean_ptr_tag(o);
+            switch (tag) {
+            case LeanString: {
+                size_t sz = lean_string_size(o);
+                uint64 h = mix_u64(0x517cc1b727220a95ULL, sz);
+                h = hash_str(sz, reinterpret_cast<unsigned char const *>(lean_string_cstr(o)), h);
+                memo.emplace(o, h);
+                out = h;
+                return true;
+            }
+            case LeanScalarArray: {
+                size_t sz = lean_sarray_size(o);
+                unsigned elem_sz = lean_sarray_elem_size(o);
+                uint64 h = mix_u64(0x2545f4914f6cdd1dULL, mix_u64(elem_sz, sz));
+                h = hash_str(sz * elem_sz, lean_to_sarray(o)->m_data, h);
+                memo.emplace(o, h);
+                out = h;
+                return true;
+            }
+            case LeanMPZ: {
+                std::string s = to_mpz(o)->m_value.to_string();
+                uint64 h = hash_str(s.size(), reinterpret_cast<unsigned char const *>(s.data()), 0x6a09e667f3bcc909ULL);
+                memo.emplace(o, h);
+                out = h;
+                return true;
+            }
+            case LeanThunk: {
+                stack.push_back({o, 0, 1, 0xbb67ae8584caa73bULL, false});
+                return false;
+            }
+            case LeanTask: {
+                stack.push_back({o, 0, 1, 0x3c6ef372fe94f82bULL, false});
+                return false;
+            }
+            case LeanArray: {
+                size_t sz = lean_array_size(o);
+                uint64 h = mix_u64(0xa54ff53a5f1d36f1ULL, sz);
+                if (sz == 0) {
+                    memo.emplace(o, h);
+                    out = h;
+                    return true;
+                }
+                stack.push_back({o, 0, sz, h, true});
+                return false;
+            }
+            case LeanClosure:
+                throw exception("Closures cannot be hashed");
+            case LeanExternal:
+                throw exception("External objects cannot be hashed");
+            case LeanRef:
+            case LeanPromise:
+            case LeanReserved:
+                throw exception("Unsupported object tag for structural hash");
+            default: {
+                unsigned num_objs = lean_ctor_num_objs(o);
+                size_t total_sz = lean_object_byte_size(o);
+                size_t hdr_objs = sizeof(lean_ctor_object) + sizeof(void *) * num_objs;
+                size_t scalar_sz = total_sz > hdr_objs ? total_sz - hdr_objs : 0;
+                uint64 h = mix_u64(tag, mix_u64(num_objs, scalar_sz));
+                if (scalar_sz > 0) {
+                    h = hash_str(scalar_sz, lean_ctor_scalar_cptr(o), h);
+                }
+                if (num_objs == 0) {
+                    memo.emplace(o, h);
+                    out = h;
+                    return true;
+                }
+                stack.push_back({o, 0, num_objs, h, false});
+                return false;
+            }
+            }
+        };
+
+        uint64 result = 0;
+        if (push_or_leaf(root, result)) return result;
+
+        while (!stack.empty()) {
+            frame & f = stack.back();
+            if (f.idx < f.count) {
+                object * child = nullptr;
+                unsigned tag = lean_ptr_tag(f.obj);
+                if (f.is_array) {
+                    child = lean_array_get_core(f.obj, f.idx);
+                } else if (tag == LeanThunk) {
+                    child = lean_thunk_get(f.obj);
+                } else if (tag == LeanTask) {
+                    child = lean_task_get(f.obj);
+                } else {
+                    child = lean_ctor_get(f.obj, f.idx);
+                }
+                f.idx++;
+                uint64 ch = 0;
+                if (push_or_leaf(child, ch)) {
+                    f.acc = mix_u64(f.acc, ch);
+                }
+            } else {
+                uint64 h = f.acc;
+                object * done = f.obj;
+                stack.pop_back();
+                memo.emplace(done, h);
+                if (stack.empty()) {
+                    result = h;
+                } else {
+                    stack.back().acc = mix_u64(stack.back().acc, h);
+                }
+            }
+        }
+        return result;
+    }
+};
+} // namespace
+
+extern "C" LEAN_EXPORT object * lean_hash_compacted_value(b_obj_arg value) {
+    try {
+        structural_hasher hasher;
+        return io_result_mk_ok(lean_box_uint64(hasher.hash_obj(value)));
+    } catch (exception & ex) {
+        return io_result_mk_error(ex.what());
+    }
+}
+
 extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_obj_arg mod, b_obj_arg odata,
                                                            b_obj_arg odep_regions, obj_arg oprev,
                                                            uint8 allow_closures_u8) {

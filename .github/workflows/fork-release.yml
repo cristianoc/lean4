@@ -1,0 +1,102 @@
+name: Fork release
+
+on:
+  push:
+    tags:
+      - "*-delta*"
+
+jobs:
+  configure:
+    if: github.repository != 'leanprover/lean4'
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+      RELEASE_TAG: ${{ steps.set-release.outputs.RELEASE_TAG }}
+      LEAN_SPECIAL_VERSION_DESC: ${{ steps.set-release.outputs.LEAN_SPECIAL_VERSION_DESC }}
+    steps:
+      - name: Set release metadata
+        id: set-release
+        run: |
+          RAW_TAG="${GITHUB_REF_NAME}"
+          MACOS_ONLY="false"
+          if [[ "$RAW_TAG" == *-macos ]]; then
+            TAG_NAME="${RAW_TAG%-macos}"
+            MACOS_ONLY="true"
+          else
+            TAG_NAME="$RAW_TAG"
+          fi
+          DESC="${TAG_NAME#*-}"
+          if [[ "$DESC" == "$TAG_NAME" ]]; then
+            DESC=""
+          fi
+          echo "RELEASE_TAG=$TAG_NAME" >> "$GITHUB_OUTPUT"
+          echo "LEAN_SPECIAL_VERSION_DESC=$DESC" >> "$GITHUB_OUTPUT"
+          echo "MACOS_ONLY=$MACOS_ONLY" >> "$GITHUB_OUTPUT"
+
+      - name: Configure minimal release matrix
+        id: set-matrix
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const macosOnly = "${{ steps.set-release.outputs.MACOS_ONLY }}" === "true";
+            const matrix = [
+              ...(macosOnly ? [] : [{
+                "name": "Linux release",
+                "os": "ubuntu-latest",
+                "release": true,
+                "upload": true,
+                "target-stage": 2,
+                "test": false,
+                "shell": "nix develop .#oldGlibc -c bash -euxo pipefail {0}",
+                "llvm-url": "https://github.com/leanprover/lean-llvm/releases/download/23.1.3-1/lean-llvm-x86_64-linux-gnu.tar.zst",
+                "prepare-llvm": "../script/prepare-llvm-linux.sh lean-llvm*",
+                "binary-check": "ldd -v",
+                "CMAKE_OPTIONS": "-DLEAN_EXTRA_CXX_FLAGS=-Werror"
+              }]),
+              {
+                "name": "macOS aarch64",
+                "os": "macos-26",
+                "release": true,
+                "upload": true,
+                "target-stage": 2,
+                "test": false,
+                "CMAKE_OPTIONS": "-DLEAN_INSTALL_SUFFIX=-darwin_aarch64",
+                "shell": "bash -euxo pipefail {0}",
+                "llvm-url": "https://github.com/leanprover/lean-llvm/releases/download/23.1.3-1/lean-llvm-aarch64-apple-darwin.tar.zst",
+                "prepare-llvm": "../script/prepare-llvm-macos.sh lean-llvm*",
+                "binary-check": "otool -L",
+                "tar": "gtar"
+              }
+            ];
+            core.setOutput('matrix', matrix);
+
+  build:
+    if: github.repository != 'leanprover/lean4'
+    needs: [configure]
+    uses: ./.github/workflows/build-template.yml
+    with:
+      config: ${{ needs.configure.outputs.matrix }}
+      nightly: ""
+      LEAN_SPECIAL_VERSION_DESC: ${{ needs.configure.outputs.LEAN_SPECIAL_VERSION_DESC }}
+      RELEASE_TAG: ${{ needs.configure.outputs.RELEASE_TAG }}
+    secrets: inherit
+
+  release:
+    if: github.repository != 'leanprover/lean4'
+    runs-on: ubuntu-latest
+    needs: [configure, build]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+      - name: Release
+        uses: softprops/action-gh-release@718ea10b132b3b2eba29c1007bb80653f286566b # v3.0.1
+        with:
+          tag_name: ${{ needs.configure.outputs.RELEASE_TAG }}
+          files: artifacts/*/*
+          fail_on_unmatched_files: true
+          prerelease: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

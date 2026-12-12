@@ -35,6 +35,7 @@ return that axiom.
 It is the basis for `native_decide` and `bv_decide` tactics.
 -/
 public def nativeEqTrue (tacticName : Name) (e : Expr) (axiomDeclRange? : Option Syntax := none) : MetaM NativeEqTrueResult  := do
+  let e := observedRead .nativeProof tacticName e
   let e ← instantiateMVars e
   if e.hasFVar then
     throwError m!"Tactic `{tacticName}` failed: Cannot native decide proposition with free variables:{indentExpr e}"
