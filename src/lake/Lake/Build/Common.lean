@@ -1261,7 +1261,7 @@ public def Internal.buildLeanO
       let lean ← getLeanInstall
       let includeDir := leanIncludeDir?.elim lean.includeDir (·.1)
       let args := #["-I", includeDir.toString] ++ lean.ccFlags ++ weakArgs ++ traceArgs
-      let useShard := (← IO.getEnv "LAKE_READ_CUTOFF") == some "1" &&
+      let useShard := (← IO.getEnv "LAKE_READ_CUTOFF") != some "0" &&
         (← IO.getEnv "LAKE_SHARD_C") != some "0"
       if useShard then
         if ← (tryCompileShardedO oFile srcFile args lean.cc |>.catchExceptions fun _ => pure false) then

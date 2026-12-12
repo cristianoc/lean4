@@ -754,7 +754,7 @@ static thread_local size_t g_read_command = SIZE_MAX;
 struct read_task_imp : lean_task_imp { size_t command; };
 static bool const g_read_tasks = [] {
     auto flag = getenv("LEAN_RECORD_READS");
-    return flag && strcmp(flag, "1") == 0;
+    return !flag || strcmp(flag, "0") != 0;
 }();
 
 extern "C" LEAN_EXPORT size_t lean_read_command() { return g_read_command; }

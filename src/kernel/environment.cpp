@@ -38,11 +38,11 @@ extern "C" object * lean_runtime_deep_copy(object *);
 
 static const bool g_record_reads = [] {
     auto flag = getenv("LEAN_RECORD_READS");
-    return flag && strcmp(flag, "1") == 0;
+    return !flag || strcmp(flag, "0") != 0;
 }();
 static const bool g_module_level_reads = [] {
     auto flag = getenv("LAKE_READ_CUTOFF");
-    return flag && strcmp(flag, "1") == 0;
+    return !flag || strcmp(flag, "0") != 0;
 }();
 static std::atomic<bool> g_record_reads_active{false};
 static std::atomic<uint64_t> g_read_epoch{1};

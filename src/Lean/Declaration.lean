@@ -15,10 +15,10 @@ public section
 namespace Lean
 
 private unsafe def recordReadsEnabledImpl : Bool := unsafeBaseIO do
-  return (← IO.getEnv "LEAN_RECORD_READS") == some "1"
+  return (← IO.getEnv "LEAN_RECORD_READS") != some "0"
 
-/-- Enable command-indexed environment read tracing in the batch frontend. -/
-@[implemented_by recordReadsEnabledImpl] opaque recordReadsEnabled : Bool := false
+/-- Enable command-indexed environment read tracing in the batch frontend (opt-out with `LEAN_RECORD_READS=0`). -/
+@[implemented_by recordReadsEnabledImpl] opaque recordReadsEnabled : Bool := true
 
 /-- Tags in a batch frontend read record. The native kernel emits tags 5 through 7. -/
 inductive CommandReadKind where

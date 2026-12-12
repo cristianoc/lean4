@@ -726,7 +726,7 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
     addPureTrace mod.leanArgs "Module.leanArgs"
     let trace ← getTrace
     let readOwnInputs? ← do
-      if !recordReadsEnabled || (← IO.getEnv "LAKE_READ_CUTOFF") != some "1" ||
+      if !recordReadsEnabled || (← IO.getEnv "LAKE_READ_CUTOFF") == some "0" ||
           trace.inputs[0]?.map (·.hash) != some depTrace.hash ||
           Compiler.compiler.postponeCompile.get leanOptions.toOptions ||
           !dynlibs.isEmpty || !plugins.isEmpty ||

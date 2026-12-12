@@ -291,7 +291,7 @@ private def pushReadsStr (b : ByteArray) (s : String) : ByteArray :=
 
 def writeReads (path : System.FilePath) (env : Environment) : IO Unit := do
   disableReadRecording
-  let cutoff := (← IO.getEnv "LAKE_READ_CUTOFF") == some "1"
+  let cutoff := (← IO.getEnv "LAKE_READ_CUTOFF") != some "0"
   if cutoff then
     let (exts, rows) ← collectReadsCutoff
     let mut buf := ByteArray.emptyWithCapacity (64 + rows.size * 32)

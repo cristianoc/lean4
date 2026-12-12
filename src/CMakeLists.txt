@@ -1225,6 +1225,8 @@ install(
   PATTERN "*.trace" EXCLUDE
   PATTERN "*.rsp" EXCLUDE
   PATTERN "*.filelist" EXCLUDE
+  PATTERN "*.reads" EXCLUDE
+  PATTERN "*.preads" EXCLUDE
 )
 
 # symlink source into expected installation location for go-to-definition, if file system allows it

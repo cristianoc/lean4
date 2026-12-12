@@ -1,9 +1,16 @@
 set -eu
+unset LEAN_RECORD_READS LAKE_READ_CUTOFF
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 LEAN_RECORD_READS=0 lean Reads.lean -o "$dir/off.olean"
 test ! -e "$dir/off.olean.reads"
-LEAN_RECORD_READS=1 lean Reads.lean -o "$dir/on.olean"
+lean Reads.lean -o "$dir/default.olean"
+cmp "$dir/off.olean" "$dir/default.olean"
+python3 - "$dir/default.olean.reads" <<'PY'
+import sys
+assert open(sys.argv[1], "rb").read(4) == b"LMR1"
+PY
+LAKE_READ_CUTOFF=0 lean Reads.lean -o "$dir/on.olean"
 cmp "$dir/off.olean" "$dir/on.olean"
 python3 - "$dir/on.olean.reads" <<'PY'
 import json
@@ -34,7 +41,7 @@ assert (24, "missingProbeSuffix") in command("suffixProbe")
 PY
 
 # Code emission runs after the frontend and can consult imported compiler attributes.
-LEAN_RECORD_READS=1 lean Reads.lean -o "$dir/code.olean" -i "$dir/code.ilean" -c "$dir/code.c"
+LAKE_READ_CUTOFF=0 lean Reads.lean -o "$dir/code.olean" -i "$dir/code.ilean" -c "$dir/code.c"
 python3 - "$dir/code.olean.reads" <<'PY'
 import json
 import sys

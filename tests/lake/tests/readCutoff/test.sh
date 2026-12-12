@@ -11,7 +11,7 @@ TOML
 mkdir Example
 echo 'theorem original : True := trivial' > Example/Base.lean
 echo 'import Example.Base' > Example.lean
-export LEAN_RECORD_READS=1 LAKE_READ_CUTOFF=1
+unset LEAN_RECORD_READS LAKE_READ_CUTOFF
 "${LAKE:-lake}" build Example
 prefix=.lake/build/lib/lean/Example
 cp "$prefix.trace" first.trace
@@ -63,3 +63,9 @@ if grep -F 'Built Example.Join (' compatible.log; then exit 1; fi
 echo 'theorem forkName : False → True := fun _ => trivial' > Example/Sibling.lean
 if "${LAKE:-lake}" build +Example.Join > conflict.log 2>&1; then exit 1; fi
 grep -F "environment already contains 'forkName'" conflict.log
+
+"${LAKE:-lake}" build Example
+sed 's/id (id trivial)/id (id (id trivial))/' Example/Base.lean > optout_base.lean
+mv optout_base.lean Example/Base.lean
+LAKE_READ_CUTOFF=0 "${LAKE:-lake}" build Example > optout.log 2>&1
+grep -F 'Built Example (' optout.log
